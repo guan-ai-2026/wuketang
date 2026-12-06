@@ -110,6 +110,7 @@
   }
   .tile video { width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; transform: scaleX(-1); }
   .tile.remote video { transform: none; }
+  .tile.sharing video { transform: none; }
   .tile .placeholder {
     position: absolute; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 8px; color: var(--muted); font-size: 13px;
@@ -252,6 +253,7 @@
   <div class="controls">
     <button class="ctl on" id="micBtn"><span class="c-ico">🎙️</span><span>静音</span></button>
     <button class="ctl on" id="camBtn"><span class="c-ico">📷</span><span>关闭摄像头</span></button>
+    <button class="ctl" id="screenBtn"><span class="c-ico">🖥️</span><span>共享屏幕</span></button>
     <button class="ctl" id="topicBtn"><span class="c-ico">📌</span><span>话题</span></button>
     <button class="ctl" id="speakerBtn"><span class="c-ico">🔊</span><span>扬声器</span></button>
     <button class="ctl hangup" id="leaveBtn"><span class="c-ico">📞</span><span>离开</span></button>
@@ -334,6 +336,9 @@ const state = {
   micOn: true,
   camOn: true,
   speakerOn: true,
+  sharing: false,
+  screenTrack: null,
+  shareMode: null,
   peers: {},        // remoteId -> { name, slot, conn, call, stream, micOn, camOn }
   topic: '',
   joined: false,
@@ -477,8 +482,18 @@ function claimSlot() {
 function setupPeerHandlers() {
   const p = state.peer;
   p.on('call', (call) => {
-    call.answer(state.myStream);
+    const answerStream = (state.sharing && state.shareMode === 'recall' && state.screenTrack)
+      ? buildShareStream(state.screenTrack)
+      : state.myStream;
+    call.answer(answerStream);
     attachCall(call);
+    if (state.sharing && state.shareMode === 'replace' && state.screenTrack) {
+      setTimeout(() => {
+        const pc = call.peerConnection;
+        const sender = pc && pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+        if (sender) sender.replaceTrack(state.screenTrack).catch(() => {});
+      }, 800);
+    }
   });
   p.on('connection', (conn) => attachConn(conn));
   p.on('disconnected', () => {
@@ -574,6 +589,11 @@ function handleData(rid, d) {
     case 'chat':
       addChat(rec.name, String(d.text || '').slice(0, 200));
       break;
+    case 'share':
+      rec.sharing = !!d.on;
+      renderRemoteTile(rid);
+      toast(rec.name + (d.on ? ' 开始共享屏幕 📺' : ' 结束了屏幕共享'));
+      break;
     case 'topic':
       setTopic(String(d.text || '').slice(0, 60), false);
       break;
@@ -634,7 +654,7 @@ function renderRemoteTile(rid) {
     tile.querySelector('.placeholder').style.display = 'flex';
     tile.querySelector('.placeholder span').textContent = '正在连接…';
   }
-  tile.querySelector('.tname').textContent = rec.name;
+  tile.querySelector('.tname').textContent = rec.name + (rec.sharing ? ' 📺 共享中' : '');
   applyTileState(tile, rec.micOn, rec.camOn);
   updateGrid();
 }
@@ -696,6 +716,101 @@ $('speakerBtn').addEventListener('click', () => {
   document.querySelectorAll('.tile.remote video').forEach((v) => (v.muted = !state.speakerOn));
   setCtl($('speakerBtn'), state.speakerOn, '🔊', '扬声器', '已静音播放');
 });
+
+/* ---------------- 屏幕共享 ---------------- */
+const canShareScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+if (!canShareScreen) $('screenBtn').style.display = 'none'; // 移动端浏览器多不支持，隐藏入口
+
+$('screenBtn').addEventListener('click', () => {
+  if (!state.joined) return;
+  if (state.sharing) stopShare();
+  else startShare();
+});
+
+function buildShareStream(screenTrack) {
+  const tracks = state.myStream.getAudioTracks().concat([screenTrack]);
+  return new MediaStream(tracks);
+}
+function replaceVideoTrackAll(track) {
+  Object.values(state.peers).forEach((rec) => {
+    const pc = rec.call && rec.call.peerConnection;
+    if (!pc) return;
+    const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    if (sender) sender.replaceTrack(track).catch(() => {});
+  });
+}
+function sendStreamTo(rec, stream) {
+  const rid = rec.conn ? rec.conn.peer : null;
+  if (!rid) return;
+  if (rec.call) { try { rec.call.close(); } catch (_) {} rec.call = null; }
+  try { attachCall(state.peer.call(rid, stream)); } catch (_) {}
+}
+function recastAll(stream) {
+  Object.values(state.peers).forEach((rec) => sendStreamTo(rec, stream));
+}
+async function startShare() {
+  if (!canShareScreen) { toast('当前设备不支持屏幕共享，请在电脑浏览器中使用'); return; }
+  let track;
+  try {
+    const disp = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 15 }, audio: false,
+    });
+    track = disp.getVideoTracks()[0];
+  } catch (_) { return; } // 用户取消选择
+  if (!track) return;
+  state.screenTrack = track;
+  state.sharing = true;
+  track.onended = () => stopShare(); // 浏览器自带的"停止共享"按钮
+  const camTrack = state.myStream.getVideoTracks()[0];
+  state.shareMode = camTrack ? 'replace' : 'recall';
+  if (state.shareMode === 'replace') {
+    replaceVideoTrackAll(track);
+  } else {
+    toast('未开启摄像头，正在以屏幕画面重新连接…');
+    recastAll(buildShareStream(track));
+  }
+  const myTile = document.querySelector('[data-self]');
+  if (myTile) {
+    const v = myTile.querySelector('video');
+    v.srcObject = state.shareMode === 'replace' ? new MediaStream([track]) : buildShareStream(track);
+    myTile.classList.add('sharing');
+    myTile.querySelector('.placeholder').style.display = 'none';
+  }
+  setShareCtl(true);
+  broadcast({ type: 'share', on: true });
+  toast('屏幕共享中：再次点击本按钮，或点浏览器"停止共享"结束');
+}
+function stopShare() {
+  if (!state.sharing) return;
+  state.sharing = false;
+  if (state.screenTrack) {
+    try { state.screenTrack.onended = null; } catch (_) {}
+    try { state.screenTrack.stop(); } catch (_) {}
+    state.screenTrack = null;
+  }
+  const camTrack = state.myStream.getVideoTracks()[0];
+  if (state.shareMode === 'replace') {
+    if (camTrack) replaceVideoTrackAll(camTrack);
+  } else {
+    recastAll(state.myStream);
+  }
+  state.shareMode = null;
+  const myTile = document.querySelector('[data-self]');
+  if (myTile) {
+    const v = myTile.querySelector('video');
+    v.srcObject = state.myStream;
+    myTile.classList.remove('sharing');
+    applyTileState(myTile, state.micOn, state.camOn);
+  }
+  setShareCtl(false);
+  broadcast({ type: 'share', on: false });
+}
+function setShareCtl(on) {
+  const btn = $('screenBtn');
+  btn.classList.toggle('off', on);
+  btn.querySelector('.c-ico').textContent = on ? '🛑' : '🖥️';
+  btn.querySelector('span:last-child').textContent = on ? '停止共享' : '共享屏幕';
+}
 $('leaveBtn').addEventListener('click', () => {
   if (confirm('确定离开课堂？')) leaveRoom();
 });
@@ -813,6 +928,13 @@ document.querySelectorAll('[data-close]').forEach((b) =>
 function leaveRoom() {
   state.joined = false;
   clearInterval(state.ensureTimer);
+  if (state.screenTrack) {
+    try { state.screenTrack.onended = null; } catch (_) {}
+    try { state.screenTrack.stop(); } catch (_) {}
+    state.screenTrack = null;
+  }
+  state.sharing = false;
+  state.shareMode = null;
   Object.keys(state.peers).forEach(removePeer);
   if (state.peer) { try { state.peer.destroy(); } catch (_) {} state.peer = null; }
   if (state.myStream) { state.myStream.getTracks().forEach((t) => t.stop()); state.myStream = null; }
