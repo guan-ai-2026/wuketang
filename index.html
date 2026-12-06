@@ -96,6 +96,7 @@
   }
   .topic-bar.show { display: flex; }
   .topic-bar .t-label { flex-shrink: 0; font-weight: 700; }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
   .topic-bar .t-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .grid {
@@ -311,10 +312,11 @@
     <div class="drawer-body">
       <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-bottom:12px;">
         选择本机的 PPT（.pptx）或 PDF 文件，课件会自动分发到每位成员手机上，翻页全员同步。<br />
-        提示：PDF 兼容性最佳，PPTX 复杂排版建议先导出为 PDF。
+        提示：PDF 兼容性最佳，PPTX 复杂排版建议先导出为 PDF。<br />
+        若点击无反应，请改用系统浏览器（Chrome / Safari）打开本页——部分内置浏览器不支持选择文件。
       </div>
-      <input type="file" id="deckFile" accept=".pptx,.pdf" style="display:none" />
-      <button class="btn btn-primary" id="deckPickBtn">📂 选择课件开始播放</button>
+      <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" />
+      <label class="btn btn-primary" id="deckPickBtn" for="deckFile">📂 选择课件开始播放</label>
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
@@ -908,7 +910,7 @@ const DECK_CHUNK = 16 * 1024;   // 16KB 分片，避开 WebRTC 数据通道单�
 const DECK_MAX = 30 * 1024 * 1024;
 
 $('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
-$('deckPickBtn').addEventListener('click', () => $('deckFile').click());
+// 文件选择由 label for=deckFile 原生触发（兼容各类内置浏览器），不再用脚本模拟点击
 $('deckFile').addEventListener('change', (e) => {
   const f = e.target.files[0];
   e.target.value = '';
