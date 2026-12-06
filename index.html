@@ -199,6 +199,27 @@
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  /* ---------- 课件播放层 ---------- */
+  #deckOverlay {
+    position: fixed; inset: 0; z-index: 30; background: #0a0d18;
+    display: none; flex-direction: column;
+  }
+  #deckOverlay.show { display: flex; }
+  .deck-top {
+    display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+    border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .deck-name { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .deck-page { font-size: 13px; color: var(--muted); flex-shrink: 0; }
+  .deck-stage { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
+  .deck-stage canvas, .deck-stage img, .deck-stage .pptx-wrap { max-width: 100%; border-radius: 8px; background: #fff; }
+  .deck-stage .pptx-wrap { width: 960px; max-width: 100%; }
+  .deck-stage .deck-empty { color: var(--muted); font-size: 14px; align-self: center; }
+  .deck-nav {
+    display: flex; gap: 12px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line); background: var(--panel);
+  }
+
   .overlay-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 15; display: none; }
   .overlay-mask.show { display: block; }
 
@@ -254,6 +275,7 @@
     <button class="ctl on" id="micBtn"><span class="c-ico">🎙️</span><span>静音</span></button>
     <button class="ctl on" id="camBtn"><span class="c-ico">📷</span><span>关闭摄像头</span></button>
     <button class="ctl" id="screenBtn"><span class="c-ico">🖥️</span><span>共享屏幕</span></button>
+    <button class="ctl" id="deckBtn"><span class="c-ico">📄</span><span>课件</span></button>
     <button class="ctl" id="topicBtn"><span class="c-ico">📌</span><span>话题</span></button>
     <button class="ctl" id="speakerBtn"><span class="c-ico">🔊</span><span>扬声器</span></button>
     <button class="ctl hangup" id="leaveBtn"><span class="c-ico">📞</span><span>离开</span></button>
@@ -279,6 +301,36 @@
   <div class="drawer" id="topicDrawer">
     <div class="drawer-head"><span>📌 生活知识话题</span><button class="icon-btn" data-close="topicDrawer">✕</button></div>
     <div class="drawer-body" id="topicBody"></div>
+  </div>
+
+  <!-- 课件抽屉 -->
+  <div class="drawer" id="deckDrawer">
+    <div class="drawer-head"><span>📄 课件播放</span><button class="icon-btn" data-close="deckDrawer">✕</button></div>
+    <div class="drawer-body">
+      <div style="font-size:13px;color:var(--muted);line-height:1.7;margin-bottom:12px;">
+        选择本机的 PPT（.pptx）或 PDF 文件，课件会自动分发到每位成员手机上，翻页全员同步。<br />
+        提示：PDF 兼容性最佳，PPTX 复杂排版建议先导出为 PDF。
+      </div>
+      <input type="file" id="deckFile" accept=".pptx,.pdf" style="display:none" />
+      <button class="btn btn-primary" id="deckPickBtn">📂 选择课件开始播放</button>
+      <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
+      <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
+      <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 课件全屏播放层 -->
+<div id="deckOverlay">
+  <div class="deck-top">
+    <span class="deck-name" id="deckTitle"></span>
+    <span class="deck-page" id="deckPageNum"></span>
+    <button class="icon-btn" id="deckCloseBtn">✕</button>
+  </div>
+  <div class="deck-stage" id="deckStage"></div>
+  <div class="deck-nav">
+    <button class="btn btn-ghost" id="deckPrev">◀ 上一页</button>
+    <button class="btn btn-primary" id="deckNext">下一页 ▶</button>
   </div>
 </div>
 
@@ -339,6 +391,8 @@ const state = {
   sharing: false,
   screenTrack: null,
   shareMode: null,
+  deck: null,       // { name, mime, bytes, pages, idx, isPresenter, pdfDoc, pptxWrap }
+  incoming: null,   // 课件接收缓冲
   peers: {},        // remoteId -> { name, slot, conn, call, stream, micOn, camOn }
   topic: '',
   joined: false,
@@ -540,6 +594,7 @@ function attachConn(conn) {
     conn.send({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic });
     conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
     if (state.topic) conn.send({ type: 'topic', text: state.topic });
+    if (state.deck && state.deck.bytes && !state.incoming) sendDeckTo(rec); // 课件同步给新加入成员
     renderRemoteTile(rid);
     updateCount();
   });
@@ -593,6 +648,19 @@ function handleData(rid, d) {
       rec.sharing = !!d.on;
       renderRemoteTile(rid);
       toast(rec.name + (d.on ? ' 开始共享屏幕 📺' : ' 结束了屏幕共享'));
+      break;
+    case 'deck_meta':
+      handleDeckMeta(d);
+      break;
+    case 'deck_chunk':
+      handleDeckChunk(d);
+      break;
+    case 'deck_goto':
+      if (state.deck) gotoDeck(d.idx, false);
+      break;
+    case 'deck_close':
+      closeDeck(false);
+      toast(rec.name + ' 结束了课件播放');
       break;
     case 'topic':
       setTopic(String(d.text || '').slice(0, 60), false);
@@ -833,6 +901,178 @@ $('shareBtn').addEventListener('click', async () => {
   }
 });
 
+/* ---------------- 课件播放（PPT / PDF 全员同步） ---------------- */
+const DECK_CHUNK = 16 * 1024;   // 16KB 分片，避开 WebRTC 数据通道单条消息上限
+const DECK_MAX = 30 * 1024 * 1024;
+
+$('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
+$('deckPickBtn').addEventListener('click', () => $('deckFile').click());
+$('deckFile').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (f) loadDeck(f);
+});
+$('deckOpenBtn').addEventListener('click', () => { if (state.deck) gotoDeck(state.deck.idx || 1, false); });
+$('deckStopBtn').addEventListener('click', () => closeDeck(true));
+$('deckCloseBtn').addEventListener('click', () => $('deckOverlay').classList.remove('show'));
+$('deckPrev').addEventListener('click', () => gotoDeck(Math.max(1, (state.deck ? state.deck.idx : 1) - 1), true));
+$('deckNext').addEventListener('click', () => gotoDeck(Math.min(state.deck ? state.deck.pages : 1, (state.deck ? state.deck.idx : 1) + 1), true));
+
+function refreshDeckDrawer() {
+  const has = !!state.deck;
+  $('deckPickBtn').style.display = has ? 'none' : 'block';
+  $('deckOpenBtn').style.display = has ? 'block' : 'none';
+  $('deckStopBtn').style.display = has && state.deck.isPresenter ? 'block' : 'none';
+  $('deckInfo').textContent = has
+    ? '当前课件：' + state.deck.name + '（' + (state.deck.pages || '…') + ' 页）'
+    : '';
+}
+
+async function loadDeck(file) {
+  if (!state.joined) return;
+  if (file.size > DECK_MAX) { toast('课件过大（上限 30MB），请压缩或转 PDF'); return; }
+  const mime = /\.pdf$/i.test(file.name) ? 'pdf' : 'pptx';
+  try {
+    const bytes = await file.arrayBuffer();
+    state.deck = { name: file.name.slice(0, 60), mime, bytes, pages: 0, idx: 1, isPresenter: true };
+    toast('正在向全体成员分发课件…', 3000);
+    broadcastDeckTo(null);
+    await renderDeck();
+    refreshDeckDrawer();
+    gotoDeck(1, true);
+    toast('课件播放中：全员已同步，可翻页');
+  } catch (err) {
+    state.deck = null;
+    toast('课件加载失败：' + (mime === 'pptx' ? '建议导出为 PDF 后重试' : '请更换文件'));
+  }
+}
+
+/* 分发课件：bytes 16KB 分片，逐成员发送 */
+async function sendDeckTo(rec) {
+  const d = state.deck;
+  if (!d || !d.bytes) return;
+  const buf = new Uint8Array(d.bytes);
+  const total = Math.ceil(buf.length / DECK_CHUNK);
+  sendTo(rec, { type: 'deck_meta', name: d.name, mime: d.mime, size: buf.length, total });
+  for (let seq = 0; seq < total; seq++) {
+    sendTo(rec, { type: 'deck_chunk', seq, data: buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK) });
+    if (rec.conn && rec.conn.dataChannel && rec.conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  sendTo(rec, { type: 'deck_goto', idx: d.idx });
+}
+function broadcastDeckTo(skipRid) {
+  Object.entries(state.peers).forEach(([rid, rec]) => { if (rid !== skipRid) sendDeckTo(rec); });
+}
+function sendTo(rec, data) {
+  if (rec.conn && rec.conn.open) { try { rec.conn.send(data); } catch (_) {} }
+}
+
+/* 接收课件分片 */
+function handleDeckMeta(d) {
+  if (d.size > DECK_MAX) return;
+  state.incoming = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total), lastPct: -1 };
+}
+function handleDeckChunk(d) {
+  const inc = state.incoming;
+  if (!inc || typeof d.seq !== 'number' || !(d.data instanceof ArrayBuffer || d.data instanceof Uint8Array)) return;
+  const u8 = d.data instanceof Uint8Array ? d.data : new Uint8Array(d.data);
+  if (!inc.parts[d.seq]) { inc.parts[d.seq] = u8; inc.got += u8.length; }
+  const pct = Math.floor((inc.got / inc.size) * 100);
+  if (pct >= inc.lastPct + 25) { inc.lastPct = pct; toast('课件接收中 ' + pct + '%…', 1500); }
+  if (inc.got >= inc.size) {
+    const bytes = new Uint8Array(inc.size);
+    let off = 0;
+    for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), off += inc.parts[i].length; }
+    state.deck = { name: inc.name, mime: inc.mime, bytes: bytes.buffer, pages: 0, idx: 1, isPresenter: false };
+    state.incoming = null;
+    renderDeck().then(() => { toast('课件已就绪：' + state.deck.name); gotoDeck(state.deck.idx, false); refreshDeckDrawer(); });
+  }
+}
+
+/* 本地渲染：PDF 用 pdf.js 逐页渲染；PPTX 用 pptx-preview 渲染 */
+async function ensurePdfJs() {
+  if (window.pdfjsLib) return;
+  await new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    s.onload = res; s.onerror = rej; document.head.appendChild(s);
+  });
+  const worker = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js').then((r) => r.blob());
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(worker);
+}
+async function renderDeck() {
+  const d = state.deck;
+  if (!d) return;
+  const stage = $('deckStage');
+  stage.innerHTML = '<div class="deck-empty">课件加载中…</div>';
+  try {
+    if (d.mime === 'pdf') {
+      await ensurePdfJs();
+      d.pdfDoc = await window.pdfjsLib.getDocument({ data: new Uint8Array(d.bytes.slice(0)) }).promise;
+      d.pages = d.pdfDoc.numPages;
+    } else {
+      const mod = await import('https://cdn.jsdelivr.net/npm/pptx-preview@1.0.5/+esm')
+        .catch(() => import('https://esm.sh/pptx-preview@1.0.5'));
+      stage.innerHTML = '';
+      const wrap = document.createElement('div');
+      wrap.className = 'pptx-wrap';
+      stage.appendChild(wrap);
+      const viewer = mod.init(wrap, { width: 960, height: 540 });
+      viewer.preview(d.bytes.slice(0));
+      await new Promise((r) => setTimeout(r, 1000));
+      d.pptxWrap = wrap;
+      d.pages = Math.max(1, wrap.children.length);
+    }
+  } catch (err) {
+    stage.innerHTML = '<div class="deck-empty">课件渲染失败' + (d.mime === 'pptx' ? '，建议导出为 PDF 后重新分享' : '') + '</div>';
+    d.pages = d.pages || 1;
+  }
+  updateDeckPageNum();
+}
+async function gotoDeck(idx, sync) {
+  const d = state.deck;
+  if (!d) return;
+  d.idx = Math.min(Math.max(1, idx), d.pages || 1);
+  $('deckTitle').textContent = d.name;
+  $('deckOverlay').classList.add('show');
+  updateDeckPageNum();
+  if (d.mime === 'pdf') {
+    await renderPdfPage(d.idx);
+  } else if (d.pptxWrap && d.pptxWrap.children[d.idx - 1]) {
+    d.pptxWrap.children[d.idx - 1].scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+  if (sync) broadcast({ type: 'deck_goto', idx: d.idx });
+}
+async function renderPdfPage(n) {
+  const d = state.deck;
+  const stage = $('deckStage');
+  try {
+    const page = await d.pdfDoc.getPage(n);
+    const base = page.getViewport({ scale: 1 });
+    const scale = Math.min(1000 / base.width, (window.innerHeight - 140) / base.height, 2);
+    const vp = page.getViewport({ scale });
+    stage.innerHTML = '';
+    const canvas = document.createElement('canvas');
+    canvas.width = vp.width; canvas.height = vp.height;
+    stage.appendChild(canvas);
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  } catch (_) {}
+}
+function updateDeckPageNum() {
+  const d = state.deck;
+  $('deckPageNum').textContent = d ? ((d.idx || 1) + ' / ' + (d.pages || '…')) : '';
+}
+function closeDeck(sync) {
+  if (sync) broadcast({ type: 'deck_close' });
+  state.deck = null;
+  state.incoming = null;
+  $('deckOverlay').classList.remove('show');
+  $('deckStage').innerHTML = '';
+  refreshDeckDrawer();
+}
+
 /* ---------------- 聊天 ---------------- */
 $('chatBtn').addEventListener('click', () => openDrawer('chatDrawer'));
 $('memberBtn').addEventListener('click', () => { renderMembers(); openDrawer('memberDrawer'); });
@@ -935,6 +1175,10 @@ function leaveRoom() {
   }
   state.sharing = false;
   state.shareMode = null;
+  state.deck = null;
+  state.incoming = null;
+  $('deckOverlay').classList.remove('show');
+  $('deckStage').innerHTML = '';
   Object.keys(state.peers).forEach(removePeer);
   if (state.peer) { try { state.peer.destroy(); } catch (_) {} state.peer = null; }
   if (state.myStream) { state.myStream.getTracks().forEach((t) => t.stop()); state.myStream = null; }
