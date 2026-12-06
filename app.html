@@ -259,7 +259,7 @@
   <div class="hint">
     建议使用 Chrome / Edge / Safari 浏览器<br />
     手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-    <span style="color:#6c7694">应用版本 v4 · 2026-12-06</span>
+    <span style="color:#6c7694">应用版本 v5 · 2026-12-06</span>
   </div>
 </div>
 
@@ -289,6 +289,9 @@
     <button class="ctl" id="speakerBtn"><span class="c-ico">🔊</span><span>扬声器</span></button>
     <button class="ctl hangup" id="leaveBtn"><span class="c-ico">📞</span><span>离开</span></button>
   </div>
+
+  <!-- 遮罩：置于房间容器内，确保抽屉(z-index:20)压在遮罩(z-index:15)之上可正常点击 -->
+  <div class="overlay-mask" id="mask"></div>
 
   <!-- 聊天抽屉 -->
   <div class="drawer" id="chatDrawer">
@@ -345,7 +348,6 @@
   </div>
 </div>
 
-<div class="overlay-mask" id="mask"></div>
 <div class="toast" id="toast"></div>
 
 <script>
