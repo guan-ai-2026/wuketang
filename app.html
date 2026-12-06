@@ -253,7 +253,8 @@
   </div>
   <div class="hint">
     建议使用 Chrome / Edge / Safari 浏览器<br />
-    手机上可「添加到主屏幕」，像 App 一样全屏使用
+    手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
+    <span style="color:#6c7694">应用版本 v3 · 2026-12-06</span>
   </div>
 </div>
 
@@ -315,8 +316,8 @@
         提示：PDF 兼容性最佳，PPTX 复杂排版建议先导出为 PDF。<br />
         若点击无反应，请改用系统浏览器（Chrome / Safari）打开本页——部分内置浏览器不支持选择文件。
       </div>
-      <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" />
-      <label class="btn btn-primary" id="deckPickBtn" for="deckFile">📂 选择课件开始播放</label>
+      <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" tabindex="-1" aria-hidden="true" />
+      <button class="btn btn-primary" id="deckPickBtn" type="button">📂 选择课件开始播放</button>
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
@@ -910,7 +911,8 @@ const DECK_CHUNK = 16 * 1024;   // 16KB 分片，避开 WebRTC 数据通道单�
 const DECK_MAX = 30 * 1024 * 1024;
 
 $('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
-// 文件选择由 label for=deckFile 原生触发（兼容各类内置浏览器），不再用脚本模拟点击
+// 兼容性方案：每次点击动态创建独立的文件输入框（不依赖页面隐藏控件），各浏览器通用
+$('deckPickBtn').addEventListener('click', pickDeckFile);
 $('deckFile').addEventListener('change', (e) => {
   const f = e.target.files[0];
   e.target.value = '';
@@ -930,6 +932,25 @@ function refreshDeckDrawer() {
   $('deckInfo').textContent = has
     ? '当前课件：' + state.deck.name + '（' + (state.deck.pages || '…') + ' 页）'
     : '';
+}
+
+function pickDeckFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  inp.style.position = 'fixed';
+  inp.style.left = '0';
+  inp.style.top = '0';
+  inp.style.opacity = '0';
+  document.body.appendChild(inp);
+  inp.addEventListener('change', () => {
+    const f = inp.files && inp.files[0];
+    if (inp.parentNode) inp.parentNode.removeChild(inp);
+    if (f) loadDeck(f);
+  });
+  inp.addEventListener('cancel', () => { if (inp.parentNode) inp.parentNode.removeChild(inp); });
+  setTimeout(() => { if (inp.parentNode) inp.parentNode.removeChild(inp); }, 300000);
+  inp.click();
 }
 
 async function loadDeck(file) {
