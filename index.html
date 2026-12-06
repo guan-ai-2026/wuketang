@@ -39,7 +39,7 @@
   .screen.active { display: flex; }
 
   /* ---------- 首页 ---------- */
-  #home { align-items: center; justify-content: center; padding: 24px; gap: 0; }
+  #home { align-items: center; justify-content: center; padding: 24px; gap: 0; overflow-y: auto; }
   .logo {
     width: 84px; height: 84px; border-radius: 22px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -102,6 +102,14 @@
     text-align: center; color: var(--muted); font-size: 13px;
   }
   .deck-drop.dragover { border-color: var(--accent); color: var(--text); background: rgba(79,124,255,.08); }
+
+  /* ---------- 首页本地音频播放 ---------- */
+  #audioCard { margin-top: 18px; gap: 10px; }
+  #audioName { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #audioRow { display: flex; align-items: center; gap: 10px; }
+  #audioSeek { flex: 1; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
+  #audioTime { font-size: 12px; color: var(--muted); min-width: 86px; text-align: right; font-variant-numeric: tabular-nums; }
+  #audioToggle { width: 44px; height: 44px; font-size: 18px; border-radius: 50%; flex-shrink: 0; }
   .topic-bar .t-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .grid {
@@ -259,7 +267,20 @@
   <div class="hint">
     建议使用 Chrome / Edge / Safari 浏览器<br />
     手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-    <span style="color:#6c7694">应用版本 v5 · 2026-12-06</span>
+    <span style="color:#6c7694">应用版本 v6 · 2026-12-07</span>
+  </div>
+
+  <!-- 本地音频播放（仅本机播放，不联网传输） -->
+  <div class="card" id="audioCard">
+    <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 播放本地音频</button>
+    <div id="audioPlayer" style="display:none">
+      <div id="audioName"></div>
+      <div id="audioRow">
+        <button class="icon-btn" id="audioToggle">▶️</button>
+        <input type="range" id="audioSeek" min="0" max="1000" value="0" />
+        <span id="audioTime">0:00 / 0:00</span>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1217,6 +1238,63 @@ $('mask').addEventListener('click', closeDrawers);
 document.querySelectorAll('[data-close]').forEach((b) =>
   b.addEventListener('click', () => closeDrawers())
 );
+
+/* ---------------- 本地音频播放（首页，仅本机播放） ---------------- */
+let audioEl = null;
+$('audioPickBtn').addEventListener('click', pickAudioFile);
+function pickAudioFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'audio/*,.mp3,.wav,.m4a,.flac,.aac,.ogg';
+  inp.style.position = 'fixed';
+  inp.style.left = '0';
+  inp.style.top = '0';
+  inp.style.opacity = '0';
+  document.body.appendChild(inp);
+  inp.addEventListener('change', () => {
+    const f = inp.files && inp.files[0];
+    if (inp.parentNode) inp.parentNode.removeChild(inp);
+    if (f) startLocalAudio(f);
+  });
+  inp.addEventListener('cancel', () => { if (inp.parentNode) inp.parentNode.removeChild(inp); });
+  setTimeout(() => { if (inp.parentNode) inp.parentNode.removeChild(inp); }, 300000);
+  inp.click();
+}
+function startLocalAudio(file) {
+  if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
+  audioEl = new Audio(URL.createObjectURL(file));
+  window.__audioEl = audioEl; // 便于自动化测试与排查
+  audioEl.addEventListener('loadedmetadata', updateAudioUI);
+  audioEl.addEventListener('timeupdate', updateAudioUI);
+  audioEl.addEventListener('ended', () => { $('audioToggle').textContent = '▶️'; });
+  audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
+  $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
+  $('audioPlayer').style.display = 'block';
+  $('audioToggle').textContent = '⏸';
+  audioEl.play().catch(() => { $('audioToggle').textContent = '▶️'; toast('播放失败：该音频格式浏览器不支持'); });
+}
+$('audioToggle').addEventListener('click', () => {
+  if (!audioEl) return;
+  if (audioEl.paused) {
+    audioEl.play().catch(() => toast('播放失败'));
+    $('audioToggle').textContent = '⏸';
+  } else {
+    audioEl.pause();
+    $('audioToggle').textContent = '▶️';
+  }
+});
+$('audioSeek').addEventListener('input', () => {
+  if (audioEl && audioEl.duration) audioEl.currentTime = audioEl.duration * ($('audioSeek').value / 1000);
+});
+function fmtTime(s) {
+  s = Math.floor(s || 0);
+  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+}
+function updateAudioUI() {
+  if (!audioEl) return;
+  $('audioSeek').value = audioEl.duration ? Math.round(audioEl.currentTime / audioEl.duration * 1000) : 0;
+  $('audioTime').textContent = fmtTime(audioEl.currentTime) + ' / ' + fmtTime(audioEl.duration);
+}
 
 /* ---------------- 离开 ---------------- */
 function leaveRoom() {
