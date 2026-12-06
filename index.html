@@ -39,7 +39,12 @@
   .screen.active { display: flex; }
 
   /* ---------- 首页 ---------- */
-  #home { align-items: center; justify-content: center; padding: 24px; gap: 0; overflow-y: auto; }
+  #home { align-items: center; justify-content: center; padding: 24px 24px 0; gap: 0; overflow-y: auto; }
+  #home .home-main { width: 100%; max-width: 380px; display: flex; flex-direction: column; align-items: center; }
+  #audioDock {
+    width: 100%; max-width: 380px; margin-top: auto;
+    padding: 10px 0 calc(12px + env(safe-area-inset-bottom));
+  }
   .logo {
     width: 84px; height: 84px; border-radius: 22px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -249,36 +254,40 @@
 
 <!-- ================= 首页 ================= -->
 <div id="home" class="screen active">
-  <div class="logo">👥</div>
-  <div class="title">五人小课堂</div>
-  <div class="subtitle">5 人音视频 · 生活知识讨论 · 免费使用</div>
-  <div class="card">
-    <div class="field">
-      <label>你的名字</label>
-      <input id="nameInput" maxlength="12" placeholder="例如：小李" />
+  <div class="home-main">
+    <div class="logo">👥</div>
+    <div class="title">五人小课堂</div>
+    <div class="subtitle">5 人音视频 · 生活知识讨论 · 免费使用</div>
+    <div class="card">
+      <div class="field">
+        <label>你的名字</label>
+        <input id="nameInput" maxlength="12" placeholder="例如：小李" />
+      </div>
+      <button class="btn btn-primary" id="createBtn">🎤 创建新课堂</button>
+      <div class="divider">或加入已有课堂</div>
+      <div class="field">
+        <input id="codeInput" maxlength="6" placeholder="输入 6 位课堂口令" style="text-transform: uppercase; letter-spacing: 4px; text-align: center; font-weight: 700;" inputmode="latin" />
+      </div>
+      <button class="btn btn-ghost" id="joinBtn">进入课堂</button>
     </div>
-    <button class="btn btn-primary" id="createBtn">🎤 创建新课堂</button>
-    <div class="divider">或加入已有课堂</div>
-    <div class="field">
-      <input id="codeInput" maxlength="6" placeholder="输入 6 位课堂口令" style="text-transform: uppercase; letter-spacing: 4px; text-align: center; font-weight: 700;" inputmode="latin" />
+    <div class="hint">
+      建议使用 Chrome / Edge / Safari 浏览器<br />
+      手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
+      <span style="color:#6c7694">应用版本 v7 · 2026-12-07</span>
     </div>
-    <button class="btn btn-ghost" id="joinBtn">进入课堂</button>
-  </div>
-  <div class="hint">
-    建议使用 Chrome / Edge / Safari 浏览器<br />
-    手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-    <span style="color:#6c7694">应用版本 v6 · 2026-12-07</span>
   </div>
 
-  <!-- 本地音频播放（仅本机播放，不联网传输） -->
-  <div class="card" id="audioCard">
-    <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 播放本地音频</button>
-    <div id="audioPlayer" style="display:none">
-      <div id="audioName"></div>
-      <div id="audioRow">
-        <button class="icon-btn" id="audioToggle">▶️</button>
-        <input type="range" id="audioSeek" min="0" max="1000" value="0" />
-        <span id="audioTime">0:00 / 0:00</span>
+  <!-- 固定在首页最底部：本地音频播放（仅本机播放，不联网传输） -->
+  <div id="audioDock">
+    <div class="card" id="audioCard">
+      <button class="btn btn-primary" id="audioPickBtn" type="button">🎵 播放本地音频</button>
+      <div id="audioPlayer" style="display:none">
+        <div id="audioName"></div>
+        <div id="audioRow">
+          <button class="icon-btn" id="audioToggle">▶️</button>
+          <input type="range" id="audioSeek" min="0" max="1000" value="0" />
+          <span id="audioTime">0:00 / 0:00</span>
+        </div>
       </div>
     </div>
   </div>
