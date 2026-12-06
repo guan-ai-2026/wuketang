@@ -97,6 +97,11 @@
   .topic-bar.show { display: flex; }
   .topic-bar .t-label { flex-shrink: 0; font-weight: 700; }
   .visually-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+  .deck-drop {
+    border: 1px dashed var(--line); border-radius: 12px; padding: 16px 10px;
+    text-align: center; color: var(--muted); font-size: 13px;
+  }
+  .deck-drop.dragover { border-color: var(--accent); color: var(--text); background: rgba(79,124,255,.08); }
   .topic-bar .t-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .grid {
@@ -254,7 +259,7 @@
   <div class="hint">
     建议使用 Chrome / Edge / Safari 浏览器<br />
     手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-    <span style="color:#6c7694">应用版本 v3 · 2026-12-06</span>
+    <span style="color:#6c7694">应用版本 v4 · 2026-12-06</span>
   </div>
 </div>
 
@@ -318,6 +323,7 @@
       </div>
       <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" tabindex="-1" aria-hidden="true" />
       <button class="btn btn-primary" id="deckPickBtn" type="button">📂 选择课件开始播放</button>
+      <div id="deckDrop" class="deck-drop">🖥️ 电脑端也可将 PPT / PDF 文件拖到此处</div>
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
@@ -348,6 +354,11 @@
  * 信令：PeerJS 免费公共服务器；媒体流：P2P 直连（外网可用）
  * ========================================================= */
 'use strict';
+
+// 全局错误提示：任何脚本异常都直接显示，便于发现问题
+window.addEventListener('error', (e) => {
+  try { toast('脚本错误：' + (e.message || '未知'), 4000); } catch (_) {}
+});
 
 const MAX_PEERS = 5;
 const TOPICS = [
@@ -935,6 +946,9 @@ function refreshDeckDrawer() {
 }
 
 function pickDeckFile() {
+  const btn = $('deckPickBtn');
+  btn.textContent = '⏳ 已触发文件选择器，请看弹出窗口';
+  setTimeout(() => { btn.textContent = '📂 选择课件开始播放'; }, 5000);
   const inp = document.createElement('input');
   inp.type = 'file';
   inp.accept = '.pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -952,6 +966,19 @@ function pickDeckFile() {
   setTimeout(() => { if (inp.parentNode) inp.parentNode.removeChild(inp); }, 300000);
   inp.click();
 }
+
+/* 电脑端拖拽文件进入课件区 */
+const deckDrop = $('deckDrop');
+['dragenter', 'dragover'].forEach((ev) =>
+  deckDrop.addEventListener(ev, (e) => { e.preventDefault(); deckDrop.classList.add('dragover'); })
+);
+['dragleave', 'drop'].forEach((ev) =>
+  deckDrop.addEventListener(ev, (e) => { e.preventDefault(); deckDrop.classList.remove('dragover'); })
+);
+deckDrop.addEventListener('drop', (e) => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) loadDeck(f);
+});
 
 async function loadDeck(file) {
   if (!state.joined) return;
