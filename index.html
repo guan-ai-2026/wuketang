@@ -41,10 +41,6 @@
   /* ---------- 首页 ---------- */
   #home { align-items: center; justify-content: center; padding: 24px 24px 0; gap: 0; overflow-y: auto; }
   #home .home-main { width: 100%; max-width: 380px; display: flex; flex-direction: column; align-items: center; }
-  #audioDock {
-    width: 100%; max-width: 380px; margin-top: auto;
-    padding: 10px 0 calc(12px + env(safe-area-inset-bottom));
-  }
   .logo {
     width: 84px; height: 84px; border-radius: 22px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -273,24 +269,10 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v7 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v8 · 2026-12-07</span>
     </div>
   </div>
 
-  <!-- 固定在首页最底部：本地音频播放（仅本机播放，不联网传输） -->
-  <div id="audioDock">
-    <div class="card" id="audioCard">
-      <button class="btn btn-primary" id="audioPickBtn" type="button">🎵 播放本地音频</button>
-      <div id="audioPlayer" style="display:none">
-        <div id="audioName"></div>
-        <div id="audioRow">
-          <button class="icon-btn" id="audioToggle">▶️</button>
-          <input type="range" id="audioSeek" min="0" max="1000" value="0" />
-          <span id="audioTime">0:00 / 0:00</span>
-        </div>
-      </div>
-    </div>
-  </div>
 </div>
 
 <!-- ================= 房间 ================= -->
@@ -357,6 +339,18 @@
       <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" tabindex="-1" aria-hidden="true" />
       <button class="btn btn-primary" id="deckPickBtn" type="button">📂 选择课件开始播放</button>
       <div id="deckDrop" class="deck-drop">🖥️ 电脑端也可将 PPT / PDF 文件拖到此处</div>
+      <div class="divider" style="margin:14px 0 10px;">🎵 本地音频播放（仅本机，不联网传输）</div>
+      <div class="card" id="audioCard">
+        <button class="btn btn-primary" id="audioPickBtn" type="button">🎵 播放本地音频</button>
+        <div id="audioPlayer" style="display:none">
+          <div id="audioName"></div>
+          <div id="audioRow">
+            <button class="icon-btn" id="audioToggle">▶️</button>
+            <input type="range" id="audioSeek" min="0" max="1000" value="0" />
+            <span id="audioTime">0:00 / 0:00</span>
+          </div>
+        </div>
+      </div>
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
