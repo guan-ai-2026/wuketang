@@ -269,7 +269,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v8 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v9 · 2026-12-07</span>
     </div>
   </div>
 
@@ -368,6 +368,7 @@
   <div class="deck-stage" id="deckStage"></div>
   <div class="deck-nav">
     <button class="btn btn-ghost" id="deckPrev">◀ 上一页</button>
+    <button class="btn btn-ghost" id="deckMusicBtn" type="button">🎵 音乐：开始</button>
     <button class="btn btn-primary" id="deckNext">下一页 ▶</button>
   </div>
 </div>
@@ -1245,6 +1246,11 @@ document.querySelectorAll('[data-close]').forEach((b) =>
 /* ---------------- 本地音频播放（首页，仅本机播放） ---------------- */
 let audioEl = null;
 $('audioPickBtn').addEventListener('click', pickAudioFile);
+function syncAudioButtons() {
+  const playing = audioEl && !audioEl.paused && !audioEl.ended;
+  $('audioToggle').textContent = playing ? '⏸' : '▶️';
+  $('deckMusicBtn').textContent = audioEl ? (playing ? '⏸ 音乐：停止' : '🎵 音乐：开始') : '🎵 音乐：开始';
+}
 function pickAudioFile() {
   const inp = document.createElement('input');
   inp.type = 'file';
@@ -1269,7 +1275,9 @@ function startLocalAudio(file) {
   window.__audioEl = audioEl; // 便于自动化测试与排查
   audioEl.addEventListener('loadedmetadata', updateAudioUI);
   audioEl.addEventListener('timeupdate', updateAudioUI);
-  audioEl.addEventListener('ended', () => { $('audioToggle').textContent = '▶️'; });
+  audioEl.addEventListener('play', syncAudioButtons);
+  audioEl.addEventListener('pause', syncAudioButtons);
+  audioEl.addEventListener('ended', syncAudioButtons);
   audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
   $('audioPlayer').style.display = 'block';
@@ -1285,6 +1293,16 @@ $('audioToggle').addEventListener('click', () => {
     audioEl.pause();
     $('audioToggle').textContent = '▶️';
   }
+  syncAudioButtons();
+});
+$('deckMusicBtn').addEventListener('click', () => {
+  if (!audioEl) { toast('请先在课件面板点「🎵 播放本地音频」选择音乐文件'); return; }
+  if (audioEl.paused || audioEl.ended) {
+    audioEl.play().catch(() => toast('播放失败'));
+  } else {
+    audioEl.pause();
+  }
+  syncAudioButtons();
 });
 $('audioSeek').addEventListener('input', () => {
   if (audioEl && audioEl.duration) audioEl.currentTime = audioEl.duration * ($('audioSeek').value / 1000);
