@@ -272,7 +272,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v10 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v11 · 2026-12-07</span>
     </div>
   </div>
 
@@ -1275,7 +1275,10 @@ function startLocalAudio(file) {
   audioEl.addEventListener('timeupdate', updateAudioUI);
   audioEl.addEventListener('play', syncAudioButtons);
   audioEl.addEventListener('pause', syncAudioButtons);
-  audioEl.addEventListener('ended', syncAudioButtons);
+  audioEl.addEventListener('ended', () => {
+    syncAudioButtons();
+    $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条，选新音乐时恢复
+  });
   audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
   $('audioPlayer').style.display = 'flex';
