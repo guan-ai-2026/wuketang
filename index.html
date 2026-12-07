@@ -8,11 +8,11 @@
 <link rel="icon" type="image/svg+xml" href="icon.svg" />
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 <title>五人小课堂 · 生活知识讨论</title>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="vendor/peerjs.min.js"></script>
 <script>
-  // CDN 兜底：jsDelivr 失败时切换到 unpkg
+  // 连接库自托管优先（同源必定可加载）；失败时按序回退公共 CDN
   if (typeof Peer === 'undefined') {
-    document.write('<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"><\/script>');
+    document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>');
   }
 </script>
 <style>
@@ -288,7 +288,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v14 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v15 · 2026-12-07</span>
     </div>
   </div>
 
@@ -527,6 +527,10 @@ function getName() {
   return n;
 }
 function enterRoom(code) {
+  if (typeof Peer === 'undefined') {
+    toast('连接组件加载失败：浏览器内核过旧或网络受限，请改用系统自带最新浏览器或 Chrome', 5000);
+    return;
+  }
   const n = getName();
   if (!n) return;
   state.name = n;
@@ -552,11 +556,13 @@ async function start() {
       state.myStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       state.camOn = false;
       toast('未获得摄像头权限，已切换为纯语音模式');
-    } catch (e2) {
-      toast('无法访问麦克风/摄像头，请检查浏览器权限设置');
-      leaveRoom();
-      return;
-    }
+  } catch (e2) {
+    // 不再退出课堂：以"文字模式"进入（可聊天、查看课件，无音视频）
+    state.myStream = new MediaStream();
+    state.camOn = false;
+    state.micOn = false;
+    toast('未获得麦克风/摄像头权限，已进入文字模式（可聊天、看课件）', 4000);
+  }
   }
   renderMyTile();
   await claimSlot();
@@ -668,7 +674,7 @@ function probePeer(rid) {
 function attachConn(conn) {
   const rid = conn.peer;
   if (state.peers[rid]) { try { conn.close(); } catch (_) {} return; }
-  const rec = { name: '成员' + ((slotFromPeerId(rid) ?? 0) + 1), slot: slotFromPeerId(rid), conn, micOn: true, camOn: true };
+  const rec = { name: '成员' + ((slotFromPeerId(rid) || 0) + 1), slot: slotFromPeerId(rid), conn, micOn: true, camOn: true };
   state.peers[rid] = rec;
   // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
   const openWatch = setTimeout(() => {
