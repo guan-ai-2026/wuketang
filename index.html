@@ -104,10 +104,13 @@
   }
   .deck-drop.dragover { border-color: var(--accent); color: var(--text); background: rgba(79,124,255,.08); }
 
-  /* ---------- 首页本地音频播放 ---------- */
-  #audioCard { margin-top: 18px; gap: 10px; }
-  #audioName { font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #audioRow { display: flex; align-items: center; gap: 10px; }
+  /* ---------- 课件播放层底部音乐控制 ---------- */
+  .deck-music {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; border-top: 1px solid var(--line); background: var(--panel);
+  }
+  .deck-music #audioPlayer { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+  .deck-music #audioName { flex: 0 1 auto; max-width: 40%; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #audioSeek { flex: 1; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
   #audioTime { font-size: 12px; color: var(--muted); min-width: 86px; text-align: right; font-variant-numeric: tabular-nums; }
   #audioToggle { width: 44px; height: 44px; font-size: 18px; border-radius: 50%; flex-shrink: 0; }
@@ -269,7 +272,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v9 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v10 · 2026-12-07</span>
     </div>
   </div>
 
@@ -339,18 +342,6 @@
       <input type="file" id="deckFile" accept=".pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" tabindex="-1" aria-hidden="true" />
       <button class="btn btn-primary" id="deckPickBtn" type="button">📂 选择课件开始播放</button>
       <div id="deckDrop" class="deck-drop">🖥️ 电脑端也可将 PPT / PDF 文件拖到此处</div>
-      <div class="divider" style="margin:14px 0 10px;">🎵 本地音频播放（仅本机，不联网传输）</div>
-      <div class="card" id="audioCard">
-        <button class="btn btn-primary" id="audioPickBtn" type="button">🎵 播放本地音频</button>
-        <div id="audioPlayer" style="display:none">
-          <div id="audioName"></div>
-          <div id="audioRow">
-            <button class="icon-btn" id="audioToggle">▶️</button>
-            <input type="range" id="audioSeek" min="0" max="1000" value="0" />
-            <span id="audioTime">0:00 / 0:00</span>
-          </div>
-        </div>
-      </div>
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
@@ -366,9 +357,17 @@
     <button class="icon-btn" id="deckCloseBtn">✕</button>
   </div>
   <div class="deck-stage" id="deckStage"></div>
+  <div class="deck-music">
+    <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 选择音乐</button>
+    <div id="audioPlayer" style="display:none">
+      <span id="audioName"></span>
+      <button class="icon-btn" id="audioToggle">▶️</button>
+      <input type="range" id="audioSeek" min="0" max="1000" value="0" />
+      <span id="audioTime">0:00 / 0:00</span>
+    </div>
+  </div>
   <div class="deck-nav">
     <button class="btn btn-ghost" id="deckPrev">◀ 上一页</button>
-    <button class="btn btn-ghost" id="deckMusicBtn" type="button">🎵 音乐：开始</button>
     <button class="btn btn-primary" id="deckNext">下一页 ▶</button>
   </div>
 </div>
@@ -1249,7 +1248,6 @@ $('audioPickBtn').addEventListener('click', pickAudioFile);
 function syncAudioButtons() {
   const playing = audioEl && !audioEl.paused && !audioEl.ended;
   $('audioToggle').textContent = playing ? '⏸' : '▶️';
-  $('deckMusicBtn').textContent = audioEl ? (playing ? '⏸ 音乐：停止' : '🎵 音乐：开始') : '🎵 音乐：开始';
 }
 function pickAudioFile() {
   const inp = document.createElement('input');
@@ -1280,7 +1278,7 @@ function startLocalAudio(file) {
   audioEl.addEventListener('ended', syncAudioButtons);
   audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
-  $('audioPlayer').style.display = 'block';
+  $('audioPlayer').style.display = 'flex';
   $('audioToggle').textContent = '⏸';
   audioEl.play().catch(() => { $('audioToggle').textContent = '▶️'; toast('播放失败：该音频格式浏览器不支持'); });
 }
@@ -1292,15 +1290,6 @@ $('audioToggle').addEventListener('click', () => {
   } else {
     audioEl.pause();
     $('audioToggle').textContent = '▶️';
-  }
-  syncAudioButtons();
-});
-$('deckMusicBtn').addEventListener('click', () => {
-  if (!audioEl) { toast('请先在课件面板点「🎵 播放本地音频」选择音乐文件'); return; }
-  if (audioEl.paused || audioEl.ended) {
-    audioEl.play().catch(() => toast('播放失败'));
-  } else {
-    audioEl.pause();
   }
   syncAudioButtons();
 });
