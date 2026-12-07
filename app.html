@@ -38,6 +38,13 @@
   .screen { position: fixed; inset: 0; display: none; flex-direction: column; }
   .screen.active { display: flex; }
 
+  /* ---------- 手机竖屏时强制横屏显示（CSS 旋转兜底，iOS 无方向锁） ---------- */
+  body.force-landscape {
+    position: absolute; top: 0; left: 100vw;
+    width: 100vh; height: 100vw;
+    transform: rotate(90deg); transform-origin: left top;
+  }
+
   /* ---------- 首页 ---------- */
   #home { align-items: center; justify-content: center; padding: 24px 24px 0; gap: 0; overflow-y: auto; }
   #home .home-main { width: 100%; max-width: 380px; display: flex; flex-direction: column; align-items: center; }
@@ -272,7 +279,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v11 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v12 · 2026-12-07</span>
     </div>
   </div>
 
@@ -478,10 +485,27 @@ $('nameInput').value = localStorage.getItem('shkt-name') || '';
 const urlRoom = new URLSearchParams(location.search).get('room');
 if (urlRoom) $('codeInput').value = String(urlRoom).toUpperCase().slice(0, 6);
 
-$('createBtn').addEventListener('click', () => enterRoom(genCode()));
+/* ---------------- 手机强制横屏 ---------------- */
+function updateLandscape() {
+  const portrait = window.innerHeight > window.innerWidth;
+  const touch = window.matchMedia('(pointer: coarse)').matches;
+  document.body.classList.toggle('force-landscape', portrait && touch);
+}
+window.addEventListener('resize', updateLandscape);
+window.addEventListener('orientationchange', updateLandscape);
+updateLandscape();
+async function tryLockLandscape() {
+  try {
+    if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
+    if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape');
+  } catch (_) { /* iOS 等不支持时由 CSS 旋转兜底 */ }
+}
+
+$('createBtn').addEventListener('click', () => { tryLockLandscape(); enterRoom(genCode()); });
 $('joinBtn').addEventListener('click', () => {
   const code = $('codeInput').value.trim().toUpperCase();
   if (code.length !== 6) { toast('请输入 6 位课堂口令'); return; }
+  tryLockLandscape();
   enterRoom(code);
 });
 $('codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('joinBtn').click(); });
