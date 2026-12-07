@@ -44,6 +44,14 @@
     width: 100vh; height: 100vw;
     transform: rotate(90deg); transform-origin: left top;
   }
+  /* 旋转容器内 fixed 定位在 iOS Safari 会错位，统一改为 absolute（body 即包含块） */
+  body.force-landscape .screen,
+  body.force-landscape #deckOverlay,
+  body.force-landscape .drawer,
+  body.force-landscape .overlay-mask,
+  body.force-landscape .toast {
+    position: absolute;
+  }
 
   /* ---------- 首页 ---------- */
   #home { align-items: center; justify-content: center; padding: 24px 24px 0; gap: 0; overflow-y: auto; }
@@ -113,9 +121,10 @@
 
   /* ---------- 课件播放层底部音乐控制 ---------- */
   .deck-music {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
     padding: 8px 14px; border-top: 1px solid var(--line); background: var(--panel);
   }
+  .deck-nav { flex-shrink: 0; }
   .deck-music #audioPlayer { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
   .deck-music #audioName { flex: 0 1 auto; max-width: 40%; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #audioSeek { flex: 1; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
@@ -238,7 +247,7 @@
   }
   .deck-name { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .deck-page { font-size: 13px; color: var(--muted); flex-shrink: 0; }
-  .deck-stage { flex: 1; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
+  .deck-stage { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
   .deck-stage canvas, .deck-stage img, .deck-stage .pptx-wrap { max-width: 100%; border-radius: 8px; background: #fff; }
   .deck-stage .pptx-wrap { width: 960px; max-width: 100%; }
   .deck-stage .deck-empty { color: var(--muted); font-size: 14px; align-self: center; }
@@ -279,7 +288,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v13 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v14 · 2026-12-07</span>
     </div>
   </div>
 
@@ -361,10 +370,11 @@
   <div class="deck-top">
     <span class="deck-name" id="deckTitle"></span>
     <span class="deck-page" id="deckPageNum"></span>
+    <button class="icon-btn" id="deckMusicBarBtn" title="音乐控制">🎵</button>
     <button class="icon-btn" id="deckCloseBtn">✕</button>
   </div>
   <div class="deck-stage" id="deckStage"></div>
-  <div class="deck-music">
+  <div class="deck-music" id="deckMusicBar" style="display:none">
     <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 选择音乐</button>
     <div id="audioPlayer" style="display:none">
       <span id="audioName"></span>
@@ -628,13 +638,17 @@ function ensureMesh() {
   for (let j = 0; j < MAX_PEERS; j++) {
     if (j === state.slot) continue;
     const rid = peerIdFor(state.code, j);
-    if (state.peers[rid]) continue;
+    const rec = state.peers[rid];
+    if (rec && rec.conn && rec.conn.open && rec.call && rec.call.open) continue;
     if (j < state.slot) {
-      const conn = state.peer.connect(rid, { reliable: true });
-      attachConn(conn);
-      const call = state.peer.call(rid, state.myStream);
-      attachCall(call);
-    } else {
+      if (!rec || !rec.conn || !rec.conn.open) {
+        if (rec) removePeer(rid); // 清掉坏记录，重建整条连接
+        attachConn(state.peer.connect(rid, { reliable: true }));
+        attachCall(state.peer.call(rid, state.myStream));
+      } else if (!rec.call || !rec.call.open) {
+        attachCall(state.peer.call(rid, state.myStream)); // 通道正常但通话缺失，重拨
+      }
+    } else if (!rec) {
       // j > 自己：预登记占位由对方主动连入；此处仅探测，避免长时间无响应
       probePeer(rid);
     }
@@ -656,7 +670,13 @@ function attachConn(conn) {
   if (state.peers[rid]) { try { conn.close(); } catch (_) {} return; }
   const rec = { name: '成员' + ((slotFromPeerId(rid) ?? 0) + 1), slot: slotFromPeerId(rid), conn, micOn: true, camOn: true };
   state.peers[rid] = rec;
+  // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
+  const openWatch = setTimeout(() => {
+    const r = state.peers[rid];
+    if (r && r.conn === conn && !conn.open) { try { conn.close(); } catch (_) {} removePeer(rid); }
+  }, 10000);
   conn.on('open', () => {
+    clearTimeout(openWatch);
     conn.send({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic });
     conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
     if (state.topic) conn.send({ type: 'topic', text: state.topic });
@@ -674,7 +694,13 @@ function attachCall(call) {
   if (!rec) { setTimeout(() => { if (state.peers[rid] && !state.peers[rid].stream) attachCall(call); }, 800); return; }
   if (rec.call && rec.call !== call) { try { rec.call.close(); } catch (_) {} }
   rec.call = call;
+  // 看门狗：通话 12 秒未收到对方媒体流则清理，由下一次网格循环重建
+  const callWatch = setTimeout(() => {
+    const r = state.peers[rid];
+    if (r && r.call === call && !r.stream) { try { call.close(); } catch (_) {} r.call = null; r.stream = null; }
+  }, 12000);
   call.on('stream', (stream) => {
+    clearTimeout(callWatch);
     rec.stream = stream;
     renderRemoteTile(rid);
   });
@@ -982,6 +1008,10 @@ $('deckFile').addEventListener('change', (e) => {
 $('deckOpenBtn').addEventListener('click', () => { if (state.deck) gotoDeck(state.deck.idx || 1, false); });
 $('deckStopBtn').addEventListener('click', () => closeDeck(true));
 $('deckCloseBtn').addEventListener('click', () => $('deckOverlay').classList.remove('show'));
+$('deckMusicBarBtn').addEventListener('click', () => {
+  const bar = $('deckMusicBar');
+  bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
+});
 $('deckPrev').addEventListener('click', () => gotoDeck(Math.max(1, (state.deck ? state.deck.idx : 1) - 1), true));
 $('deckNext').addEventListener('click', () => gotoDeck(Math.min(state.deck ? state.deck.pages : 1, (state.deck ? state.deck.idx : 1) + 1), true));
 
@@ -1320,11 +1350,13 @@ function startLocalAudio(file) {
   audioEl.addEventListener('pause', syncAudioButtons);
   audioEl.addEventListener('ended', () => {
     syncAudioButtons();
-    $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条，选新音乐时恢复
+    $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
+    $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
   });
   audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
   $('audioPlayer').style.display = 'flex';
+  $('deckMusicBar').style.display = 'flex'; // 选音乐时展开音乐栏
   $('audioToggle').textContent = '⏸';
   audioEl.play().catch(() => { $('audioToggle').textContent = '▶️'; toast('播放失败：该音频格式浏览器不支持'); });
 }
