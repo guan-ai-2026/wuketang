@@ -279,7 +279,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v12 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v13 · 2026-12-07</span>
     </div>
   </div>
 
@@ -1094,15 +1094,34 @@ function handleDeckChunk(d) {
 }
 
 /* 本地渲染：PDF 用 pdf.js 逐页渲染；PPTX 用 pptx-preview 渲染 */
+/* 本地渲染：渲染库自托管在 vendor/（与应用同源，成员端必定可加载），CDN 仅作后备 */
 async function ensurePdfJs() {
   if (window.pdfjsLib) return;
-  await new Promise((res, rej) => {
+  const loadScript = (src) => new Promise((res, rej) => {
     const s = document.createElement('script');
-    s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-    s.onload = res; s.onerror = rej; document.head.appendChild(s);
+    s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s);
   });
-  const worker = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js').then((r) => r.blob());
-  window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(worker);
+  try {
+    await loadScript('vendor/pdf.min.js');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  } catch (_) {
+    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js');
+    const worker = await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js').then((r) => r.blob());
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(worker);
+  }
+}
+async function ensurePptxPreview() {
+  if (window.pptxPreview) return window.pptxPreview;
+  try {
+    await new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = 'vendor/pptx-preview.umd.js'; s.onload = res; s.onerror = rej; document.head.appendChild(s);
+    });
+    if (window.pptxPreview && window.pptxPreview.init) return window.pptxPreview;
+  } catch (_) { /* 本地 UMD 失败时走 CDN ESM */ }
+  const mod = await import('https://cdn.jsdelivr.net/npm/pptx-preview@1.0.5/+esm')
+    .catch(() => import('https://esm.sh/pptx-preview@1.0.5'));
+  return mod;
 }
 async function renderDeck() {
   const d = state.deck;
@@ -1115,13 +1134,13 @@ async function renderDeck() {
       d.pdfDoc = await window.pdfjsLib.getDocument({ data: new Uint8Array(d.bytes.slice(0)) }).promise;
       d.pages = d.pdfDoc.numPages;
     } else {
-      const mod = await import('https://cdn.jsdelivr.net/npm/pptx-preview@1.0.5/+esm')
-        .catch(() => import('https://esm.sh/pptx-preview@1.0.5'));
+      const lib = await ensurePptxPreview();
+      const initFn = lib.init || (lib.default && lib.default.init);
       stage.innerHTML = '';
       const wrap = document.createElement('div');
       wrap.className = 'pptx-wrap';
       stage.appendChild(wrap);
-      const viewer = mod.init(wrap, { width: 960, height: 540 });
+      const viewer = initFn(wrap, { width: 960, height: 540 });
       viewer.preview(d.bytes.slice(0));
       await new Promise((r) => setTimeout(r, 1000));
       d.pptxWrap = wrap;
