@@ -124,7 +124,6 @@
     display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
     padding: 8px 14px; border-top: 1px solid var(--line); background: var(--panel);
   }
-  .deck-nav { flex-shrink: 0; }
   .deck-music #audioPlayer { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
   .deck-music #audioName { flex: 0 1 auto; max-width: 40%; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #audioSeek { flex: 1; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
@@ -246,15 +245,12 @@
     border-bottom: 1px solid var(--line); background: var(--panel);
   }
   .deck-name { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .deck-page { font-size: 13px; color: var(--muted); flex-shrink: 0; }
+  .deck-page { font-size: 13px; color: var(--muted); flex-shrink: 0; white-space: nowrap; }
+  .deck-top .deck-page-btn { width: auto; padding: 7px 14px; border-radius: 10px; font-size: 14px; flex-shrink: 0; line-height: 1; }
   .deck-stage { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; padding: 12px; }
   .deck-stage canvas, .deck-stage img, .deck-stage .pptx-wrap { max-width: 100%; border-radius: 8px; background: #fff; }
   .deck-stage .pptx-wrap { width: 960px; max-width: 100%; }
   .deck-stage .deck-empty { color: var(--muted); font-size: 14px; align-self: center; }
-  .deck-nav {
-    display: flex; gap: 12px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
-    border-top: 1px solid var(--line); background: var(--panel);
-  }
 
   .overlay-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 15; display: none; }
   .overlay-mask.show { display: block; }
@@ -288,7 +284,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v15 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v16 · 2026-12-07</span>
     </div>
   </div>
 
@@ -370,6 +366,8 @@
   <div class="deck-top">
     <span class="deck-name" id="deckTitle"></span>
     <span class="deck-page" id="deckPageNum"></span>
+    <button class="btn btn-ghost deck-page-btn" id="deckPrev" type="button">◀</button>
+    <button class="btn btn-primary deck-page-btn" id="deckNext" type="button">▶</button>
     <button class="icon-btn" id="deckMusicBarBtn" title="音乐控制">🎵</button>
     <button class="icon-btn" id="deckCloseBtn">✕</button>
   </div>
@@ -382,10 +380,6 @@
       <input type="range" id="audioSeek" min="0" max="1000" value="0" />
       <span id="audioTime">0:00 / 0:00</span>
     </div>
-  </div>
-  <div class="deck-nav">
-    <button class="btn btn-ghost" id="deckPrev">◀ 上一页</button>
-    <button class="btn btn-primary" id="deckNext">下一页 ▶</button>
   </div>
 </div>
 
