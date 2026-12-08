@@ -284,7 +284,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v18 · 2026-12-08</span>
+      <span style="color:#6c7694">应用版本 v19 · 2026-12-08</span>
     </div>
   </div>
 
@@ -334,6 +334,10 @@
   <div class="drawer" id="memberDrawer">
     <div class="drawer-head"><span>👥 课堂成员</span><button class="icon-btn" data-close="memberDrawer">✕</button></div>
     <div class="drawer-body" id="memberBody"></div>
+    <div style="padding:10px;border-top:1px solid #232842;flex-shrink:0">
+      <button class="btn btn-ghost" id="diagBtn" type="button">🔧 连接诊断（听不到声音时点这里）</button>
+      <div id="diagBody" style="margin-top:10px;font-size:12px;color:var(--muted);white-space:pre-wrap;font-family:monospace;line-height:1.6"></div>
+    </div>
   </div>
 
   <!-- 话题抽屉 -->
@@ -475,10 +479,10 @@ function slotFromPeerId(id) {
 function iceConfig() {
   return {
     iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun.qq.com:3478' },
-      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:global.stun.twilio.com:3478' },
       { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:80?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
@@ -729,6 +733,20 @@ function attachCall(call, attempt) {
     rec.stream = stream;
     renderRemoteTile(rid);
   });
+  // 通话级监控：ICE 打洞失败/连接关闭时拆除通话，交给 ensureMesh 下一轮自动重拨
+  const pc = call.peerConnection;
+  if (pc) {
+    const onPcFail = () => {
+      const cs = pc.connectionState || '';
+      const is = pc.iceConnectionState || '';
+      if (cs === 'failed' || cs === 'closed' || is === 'failed') {
+        const r = state.peers[rid];
+        if (r && r.call === call) { r.call = null; r.stream = null; try { call.close(); } catch (_) {} }
+      }
+    };
+    pc.addEventListener('connectionstatechange', onPcFail);
+    pc.addEventListener('iceconnectionstatechange', onPcFail);
+  }
   // 补挂：媒体流可能在 rec 登记前已到达，事件已错过则从 remoteStream 恢复
   if (call.remoteStream && call.remoteStream.getTracks().length && !rec.stream) {
     clearTimeout(callWatch);
@@ -851,6 +869,8 @@ function renderRemoteTile(rid) {
     if (v.srcObject !== rec.stream) v.srcObject = rec.stream;
     v.muted = !state.speakerOn;
     tile.querySelector('.placeholder').style.display = 'none';
+    // 自动播放被浏览器拦截时，用户点按任意处即可恢复（见全局 pointerdown 解锁）
+    if (v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   } else {
     v.srcObject = null;
     tile.querySelector('.placeholder').style.display = 'flex';
@@ -915,7 +935,10 @@ function rejoinCalls() {
 }
 $('speakerBtn').addEventListener('click', () => {
   state.speakerOn = !state.speakerOn;
-  document.querySelectorAll('.tile.remote video').forEach((v) => (v.muted = !state.speakerOn));
+  document.querySelectorAll('.tile.remote video').forEach((v) => {
+    v.muted = !state.speakerOn;
+    if (state.speakerOn && v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+  });
   setCtl($('speakerBtn'), state.speakerOn, '🔊', '扬声器', '已静音播放');
 });
 
@@ -1301,6 +1324,59 @@ function broadcast(data) {
 }
 
 /* ---------------- 成员 ---------------- */
+/* 自动播放解锁：浏览器拦截带声音的自动播放时，用户任意点按即恢复远端声音 */
+document.addEventListener('pointerdown', () => {
+  document.querySelectorAll('.tile.remote video').forEach((v) => {
+    if (!v.srcObject) return;
+    v.muted = !state.speakerOn;
+    if (v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+  });
+}, true);
+/* 连接诊断：真机上排查"听不到讲话"——显示 ICE 打洞结果与音频轨道/播放器状态 */
+async function collectDiag() {
+  const lines = [];
+  const mt = state.myStream && state.myStream.getAudioTracks()[0];
+  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState : '无（文字模式，未授权麦克风！）'));
+  for (const [rid, r] of Object.entries(state.peers)) {
+    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗');
+    const pc = r.call && r.call.peerConnection;
+    if (pc) {
+      s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?');
+      try {
+        const stats = await pc.getStats();
+        let pair = null;
+        stats.forEach((rep) => { if (rep.type === 'candidate-pair' && rep.state === 'succeeded' && (rep.selected || rep.nominated)) pair = rep; });
+        if (pair) {
+          const lc = stats.get(pair.localCandidateId), rc = stats.get(pair.remoteCandidateId);
+          if (lc && rc) s += '\n  打洞: 本端=' + lc.candidateType + ' 对端=' + rc.candidateType + (lc.candidateType === 'relay' || rc.candidateType === 'relay' ? '（经中继）' : '（直连）');
+          else s += '\n  打洞: 候选对信息缺失';
+          if (pair.currentRoundTripTime != null) s += ' RTT=' + Math.round(pair.currentRoundTripTime * 1000) + 'ms';
+          let audioIn = null;
+          stats.forEach((rep) => { if (rep.type === 'inbound-rtp' && rep.kind === 'audio' && !rep.isRemote) audioIn = rep; });
+          if (audioIn) s += '\n  收包: 音频包=' + (audioIn.packetsReceived || 0) + ' 丢失=' + (audioIn.packetsLost || 0);
+        } else {
+          s += '\n  打洞: 尚无成功的候选对（可能被网络拦截，正在重试）';
+        }
+      } catch (_) { s += '\n  统计: 获取失败'; }
+    } else {
+      s += '\n  连接: 无通话对象（等待重拨）';
+    }
+    const v = document.querySelector('[data-rid="' + rid + '"] video');
+    if (v && v.srcObject) {
+      const at = v.srcObject.getAudioTracks()[0];
+      s += '\n  播放: ' + (v.paused ? '已暂停（点按屏幕恢复）' : '播放中') + (v.muted ? ' 播放器静音（点🔊扬声器）' : ' 播放器有声') + (at ? ' | 轨道启用=' + at.enabled + ' 对端静音=' + at.muted : ' | 无音频轨（对方是文字模式）');
+    } else {
+      s += '\n  播放: 无对方媒体';
+    }
+    lines.push(s);
+  }
+  return lines.join('\n');
+}
+$('diagBtn').addEventListener('click', async () => {
+  $('diagBody').textContent = '正在收集诊断…';
+  try { $('diagBody').textContent = await collectDiag(); }
+  catch (e) { $('diagBody').textContent = '诊断失败：' + e.message; }
+});
 function renderMembers() {
   const body = $('memberBody');
   body.innerHTML = '';
