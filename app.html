@@ -284,7 +284,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v16 · 2026-12-07</span>
+      <span style="color:#6c7694">应用版本 v17 · 2026-12-08</span>
     </div>
   </div>
 
@@ -474,9 +474,11 @@ function iceConfig() {
   return {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun.qq.com:3478' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+      { urls: 'turn:openrelay.metered.ca:80?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
     ],
@@ -642,9 +644,9 @@ function ensureMesh() {
     if (rec && rec.conn && rec.conn.open && rec.call && rec.call.open) continue;
     if (j < state.slot) {
       if (!rec || !rec.conn || !rec.conn.open) {
-        if (rec) removePeer(rid); // 清掉坏记录，重建整条连接
+        // 通道异常：补建通道；若通话本身仍然健康则保留通话，不做整体拆除
         attachConn(state.peer.connect(rid, { reliable: true }));
-        attachCall(state.peer.call(rid, state.myStream));
+        if (!rec || !rec.call || !rec.call.open) attachCall(state.peer.call(rid, state.myStream));
       } else if (!rec.call || !rec.call.open) {
         attachCall(state.peer.call(rid, state.myStream)); // 通道正常但通话缺失，重拨
       }
@@ -660,6 +662,9 @@ function probePeer(rid) {
   state._probing = state._probing || {};
   state._probing[rid] = Date.now();
   const probe = state.peer.connect(rid, { reliable: true });
+  // 探测通道打通后正式登记到本端：对方已在收到连接事件时登记，
+  // 双方对同一通道都有收发处理，hello/状态消息才能双向流通
+  probe.on('open', () => { if (!state.peers[rid]) attachConn(probe); });
   const cleanup = () => { if (!state.peers[rid]) { try { probe.close(); } catch (_) {} } };
   probe.on('error', cleanup);
   setTimeout(cleanup, 6000);
@@ -667,15 +672,15 @@ function probePeer(rid) {
 
 function attachConn(conn) {
   const rid = conn.peer;
-  if (state.peers[rid]) { try { conn.close(); } catch (_) {} return; }
-  const rec = { name: '成员' + ((slotFromPeerId(rid) || 0) + 1), slot: slotFromPeerId(rid), conn, micOn: true, camOn: true };
-  state.peers[rid] = rec;
-  // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
-  const openWatch = setTimeout(() => {
-    const r = state.peers[rid];
-    if (r && r.conn === conn && !conn.open) { try { conn.close(); } catch (_) {} removePeer(rid); }
-  }, 10000);
-  conn.on('open', () => {
+  let rec = state.peers[rid];
+  if (rec && rec.conn && rec.conn.open) { try { conn.close(); } catch (_) {} return; }
+  if (!rec) {
+    rec = { name: '成员' + ((slotFromPeerId(rid) || 0) + 1), slot: slotFromPeerId(rid), micOn: true, camOn: true };
+    state.peers[rid] = rec;
+  }
+  rec.conn = conn; // 旧通道未打开时允许覆盖，避免坏通道永久占位
+  const onConnOpen = () => {
+    rec._connOpened = true;
     clearTimeout(openWatch);
     conn.send({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic });
     conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
@@ -683,27 +688,50 @@ function attachConn(conn) {
     if (state.deck && state.deck.bytes && !state.incoming) sendDeckTo(rec); // 课件同步给新加入成员
     renderRemoteTile(rid);
     updateCount();
-  });
+  };
+  // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
+  const openWatch = setTimeout(() => {
+    const r = state.peers[rid];
+    if (r && r.conn === conn && !conn.open) { try { conn.close(); } catch (_) {} removePeer(rid); }
+  }, 10000);
+  conn.on('open', onConnOpen);
+  if (conn.open) onConnOpen(); // 探测通道登记时可能已打开，补发 hello
   conn.on('data', (d) => handleData(rid, d));
   conn.on('close', () => removePeer(rid));
   conn.on('error', () => {});
 }
-function attachCall(call) {
+function attachCall(call, attempt) {
   const rid = call.peer;
   const rec = state.peers[rid];
-  if (!rec) { setTimeout(() => { if (state.peers[rid] && !state.peers[rid].stream) attachCall(call); }, 800); return; }
+  if (!rec) {
+    // 关键修复：对方仅拨来通话而数据通道尚未登记（探测路径竞态）时，
+    // 主动补建数据通道再重试挂流，否则本地永远拿不到对方媒体流（听不到对方）
+    if ((attempt || 0) >= 6) return;
+    setTimeout(() => {
+      if (!state.peers[rid]) attachConn(state.peer.connect(rid, { reliable: true }));
+      attachCall(call, (attempt || 0) + 1);
+    }, 600);
+    return;
+  }
   if (rec.call && rec.call !== call) { try { rec.call.close(); } catch (_) {} }
   rec.call = call;
-  // 看门狗：通话 12 秒未收到对方媒体流则清理，由下一次网格循环重建
+  // 看门狗：通话建立 12 秒仍未协商成功（call 未 open）才清理重拨；
+  // 通话已 open 但无流说明对方处于文字模式（无媒体），保留通话避免反复重拆媒体
   const callWatch = setTimeout(() => {
     const r = state.peers[rid];
-    if (r && r.call === call && !r.stream) { try { call.close(); } catch (_) {} r.call = null; r.stream = null; }
+    if (r && r.call === call && !r.stream && call.open !== true) { try { call.close(); } catch (_) {} r.call = null; r.stream = null; }
   }, 12000);
   call.on('stream', (stream) => {
     clearTimeout(callWatch);
     rec.stream = stream;
     renderRemoteTile(rid);
   });
+  // 补挂：媒体流可能在 rec 登记前已到达，事件已错过则从 remoteStream 恢复
+  if (call.remoteStream && call.remoteStream.getTracks().length && !rec.stream) {
+    clearTimeout(callWatch);
+    rec.stream = call.remoteStream;
+    renderRemoteTile(rid);
+  }
   call.on('close', () => {
     if (state.peers[rid] && state.peers[rid].call === call) {
       state.peers[rid].call = null;
@@ -769,7 +797,7 @@ function removePeer(rid) {
   delete state.peers[rid];
   const el = document.querySelector('[data-rid="' + rid + '"]');
   if (el) el.remove();
-  addChat('系统', name + ' 离开了课堂', true);
+  if (rec._connOpened) addChat('系统', name + ' 离开了课堂', true); // 从未打开过的通道不算成员离开，避免刷屏
   updateCount();
 }
 
