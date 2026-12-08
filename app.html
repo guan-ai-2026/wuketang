@@ -285,7 +285,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v21 · 2026-12-08</span>
+      <span style="color:#6c7694">应用版本 v22 · 2026-12-08</span>
     </div>
   </div>
 
@@ -337,6 +337,7 @@
     <div class="drawer-body" id="memberBody"></div>
     <div style="padding:10px;border-top:1px solid #232842;flex-shrink:0">
       <button class="btn btn-ghost" id="diagBtn" type="button">🔧 连接诊断（听不到声音时点这里）</button>
+      <button class="btn btn-ghost" id="diagCopyBtn" type="button" style="margin-left:8px">📋 复制诊断结果</button>
       <div id="diagBody" style="margin-top:10px;font-size:12px;color:var(--muted);white-space:pre-wrap;font-family:monospace;line-height:1.6"></div>
     </div>
   </div>
@@ -574,7 +575,8 @@ async function start() {
   if (state.slot < 0) return;
   setupPeerHandlers();
   ensureMesh();
-  state.ensureTimer = setInterval(ensureMesh, 8000);
+  state.ensureTimer = setInterval(ensureMesh, 5000);
+  state.voiceTimer = setInterval(voiceWatchTick, 5000);
   state.joined = true;
   addChat('系统', state.name + ' 加入了课堂', true);
   /* 新入口不注册 Service Worker：始终加载最新版，避免缓存问题 */
@@ -646,6 +648,11 @@ function setupPeerHandlers() {
 /* 与所有其他席位保持连接；序号小于自己的一方主动发起 */
 function ensureMesh() {
   if (!state.peer || !state.joined) return;
+  /* 信令断线自愈：断开超过 15 秒仍连不上则整体重建信令与连接 */
+  if (state.peer.disconnected) {
+    state._sigDownSince = state._sigDownSince || Date.now();
+    if (Date.now() - state._sigDownSince > 15000) { rebuildSignal(); return; }
+  } else state._sigDownSince = null;
   for (let j = 0; j < MAX_PEERS; j++) {
     if (j === state.slot) continue;
     const rid = peerIdFor(state.code, j);
@@ -677,6 +684,23 @@ function probePeer(rid) {
   const cleanup = () => { if (!state.peers[rid]) { try { probe.close(); } catch (_) {} } };
   probe.on('error', cleanup);
   setTimeout(cleanup, 6000);
+}
+
+/* 信令整体重建：公网信令服务偶发长时间失联，销毁后重新占席并重拨全体成员 */
+function rebuildSignal() {
+  if (state._rebuilding) return;
+  state._rebuilding = true;
+  toast('信令连接异常，正在重建课堂连接…', 3000);
+  try { state.peer.destroy(); } catch (_) {}
+  state.peer = null;
+  Object.keys(state.peers).forEach((rid) => removePeer(rid, true));
+  Promise.resolve(claimSlot()).then(() => {
+    state._rebuilding = false;
+    if (!state.joined || !state.peer) return;
+    setupPeerHandlers();
+    ensureMesh();
+    toast('连接已重建', 2000);
+  });
 }
 
 function attachConn(conn) {
@@ -788,6 +812,9 @@ function handleData(rid, d) {
     case 'chat':
       addChat(rec.name, String(d.text || '').slice(0, 200));
       break;
+    case 'voice':
+      playVoiceFrame(rid, d.pcm); // 数据通道语音中继帧
+      break;
     case 'share':
       rec.sharing = !!d.on;
       renderRemoteTile(rid);
@@ -823,16 +850,18 @@ function handleData(rid, d) {
   }
 }
 
-function removePeer(rid) {
+function removePeer(rid, silent) {
   const rec = state.peers[rid];
   if (!rec) return;
   if (rec.call) { try { rec.call.close(); } catch (_) {} }
   if (rec.conn) { try { rec.conn.close(); } catch (_) {} }
+  if (rec._rx) { try { rec._rx.gain.disconnect(); } catch (_) {} }
   const name = rec.name;
   delete state.peers[rid];
   const el = document.querySelector('[data-rid="' + rid + '"]');
   if (el) el.remove();
-  if (rec._connOpened) addChat('系统', name + ' 离开了课堂', true); // 从未打开过的通道不算成员离开，避免刷屏
+  if (rec._connOpened && !silent) addChat('系统', name + ' 离开了课堂', true); // 从未打开过的通道不算成员离开，避免刷屏
+  stopVoiceSendIfNeeded();
   updateCount();
 }
 
@@ -943,8 +972,145 @@ $('speakerBtn').addEventListener('click', () => {
     v.muted = !state.speakerOn;
     if (state.speakerOn && v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   });
+  Object.values(state.peers).forEach((r) => { if (r._rx) r._rx.gain.gain.value = state.speakerOn ? 1 : 0; });
   setCtl($('speakerBtn'), state.speakerOn, '🔊', '扬声器', '已静音播放');
 });
+
+/* ---------------- 数据通道语音中继（媒体打洞失败时自动降级） ----------------
+ * 数据通道与媒体流是两条独立的 ICE 协商：真机上常见"数据通道正常而媒体打洞失败"
+ * （蜂窝网络对称 NAT、无可用 TURN 中继）。巡检发现某成员媒体持续无音频包而数据
+ * 通道正常时，自动经数据通道传输 16kHz 压缩语音，保证三方通话有声音。 */
+function ensureVoiceCtx() {
+  if (!state.voiceCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    state.voiceCtx = new AC();
+  }
+  if (state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume(); } catch (_) {} }
+  return state.voiceCtx;
+}
+function startVoiceSend() {
+  if (state.voiceSend) return;
+  const ctx = ensureVoiceCtx();
+  if (!ctx || !state.myStream) return;
+  const track = state.myStream.getAudioTracks()[0];
+  if (!track) return;
+  try {
+    const src = ctx.createMediaStreamSource(new MediaStream([track]));
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    const mute = ctx.createGain();
+    mute.gain.value = 0; // ScriptProcessor 需连到 destination 才运行；零增益避免回授
+    node.onaudioprocess = (e) => {
+      if (!state.micOn) return;
+      const f32 = e.inputBuffer.getChannelData(0);
+      const out = downsampleTo16k(f32, ctx.sampleRate);
+      if (!out.length) return;
+      const i16 = new Int16Array(out.length);
+      for (let i = 0; i < out.length; i++) {
+        const v = Math.max(-1, Math.min(1, out[i]));
+        i16[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+      }
+      Object.entries(state.peers).forEach(([rid, rec]) => {
+        if (rec.fallback && rec.conn && rec.conn.open) { try { rec.conn.send({ type: 'voice', pcm: i16.buffer }); } catch (_) {} }
+      });
+    };
+    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+    state.voiceSend = { src, node, mute };
+  } catch (_) {}
+}
+function stopVoiceSendIfNeeded() {
+  const any = Object.keys(state.peers).some((rid) => state.peers[rid] && state.peers[rid].fallback);
+  if (any || !state.voiceSend) return;
+  try { state.voiceSend.node.disconnect(); state.voiceSend.src.disconnect(); state.voiceSend.mute.disconnect(); } catch (_) {}
+  state.voiceSend = null;
+}
+function startVoiceFallback(rec, rid) {
+  if (rec.fallback) return;
+  rec.fallback = true;
+  startVoiceSend();
+  const ctx = ensureVoiceCtx();
+  if (ctx) {
+    const gain = ctx.createGain();
+    gain.gain.value = state.speakerOn ? 1 : 0;
+    gain.connect(ctx.destination);
+    rec._rx = { ctx, gain, nextTime: 0 };
+  }
+  if (!state._fallbackToasted) {
+    state._fallbackToasted = true;
+    toast('媒体直连不通，已切换为数据中继语音（建议戴耳机避免回声）', 4000);
+  }
+  renderRemoteTile(rid);
+}
+function stopVoiceFallback(rid) {
+  const rec = state.peers[rid];
+  if (!rec || !rec.fallback) return;
+  rec.fallback = false;
+  if (rec._rx) { try { rec._rx.gain.disconnect(); } catch (_) {} rec._rx = null; }
+  stopVoiceSendIfNeeded();
+  renderRemoteTile(rid);
+}
+function playVoiceFrame(rid, pcm) {
+  const rec = state.peers[rid];
+  if (!rec || !rec._rx || !(pcm instanceof ArrayBuffer || pcm instanceof Uint8Array)) return;
+  const u8 = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm);
+  if (u8.byteLength < 2) return;
+  const { ctx, gain } = rec._rx;
+  let i16;
+  try { i16 = new Int16Array(u8.buffer, u8.byteOffset, u8.byteLength >> 1); } catch (_) { return; }
+  const buf = ctx.createBuffer(1, i16.length, 16000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const now = ctx.currentTime;
+  if (!rec._rx.nextTime || rec._rx.nextTime < now + 0.02) rec._rx.nextTime = now + 0.15; // 抖动缓冲；断流后重同步
+  src.connect(gain);
+  src.start(rec._rx.nextTime);
+  rec._rx.nextTime += buf.duration;
+}
+function downsampleTo16k(f32, rate) {
+  const step = rate / 16000;
+  if (step <= 1.001) return f32;
+  const n = Math.floor(f32.length / step);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * step);
+    const b = Math.min(f32.length, Math.floor((i + 1) * step));
+    let s = 0;
+    for (let j = a; j < b; j++) s += f32[j];
+    out[i] = s / (b - a);
+  }
+  return out;
+}
+/* 媒体健康巡检：每 5 秒检查各成员音频收包增长；连续 3 轮无增长且数据通道正常 → 切换数据中继 */
+function voiceWatchTick() {
+  if (!state.joined) return;
+  Object.entries(state.peers).forEach(async ([rid, rec]) => {
+    if (!rec.conn || !rec.conn.open) return;
+    let healthy = false;
+    if (rec.stream && rec.stream.getAudioTracks().length && rec.call && rec.call.peerConnection) {
+      try {
+        let audioIn = null;
+        (await rec.call.peerConnection.getStats()).forEach((rep) => {
+          if (rep.type === 'inbound-rtp' && rep.kind === 'audio' && !rep.isRemote) audioIn = rep;
+        });
+        if (audioIn) {
+          const bytes = audioIn.bytesReceived || 0;
+          if (rec._lastAudioBytes == null || bytes > rec._lastAudioBytes) healthy = true;
+          rec._lastAudioBytes = bytes;
+        }
+      } catch (_) {}
+    }
+    if (healthy) {
+      if (rec.fallback) { stopVoiceFallback(rid); toast('与 ' + rec.name + ' 的语音已恢复直连'); }
+      rec._voiceMiss = 0;
+      return;
+    }
+    rec._voiceMiss = (rec._voiceMiss || 0) + 1;
+    if (rec._voiceMiss >= 3) startVoiceFallback(rec, rid);
+  });
+}
+
 
 /* ---------------- 屏幕共享 ---------------- */
 const canShareScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
@@ -1343,6 +1509,7 @@ document.addEventListener('pointerdown', () => {
     v.muted = !state.speakerOn;
     if (v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   });
+  if (state.voiceCtx && state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume(); } catch (_) {} }
 }, true);
 /* 连接诊断：真机上排查"听不到讲话"——显示 ICE 打洞结果与音频轨道/播放器状态 */
 async function collectDiag() {
@@ -1350,7 +1517,7 @@ async function collectDiag() {
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState : '无（文字模式，未授权麦克风！）'));
   for (const [rid, r] of Object.entries(state.peers)) {
-    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗');
+    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' : '');
     const pc = r.call && r.call.peerConnection;
     if (pc) {
       s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?');
@@ -1388,6 +1555,20 @@ $('diagBtn').addEventListener('click', async () => {
   $('diagBody').textContent = '正在收集诊断…';
   try { $('diagBody').textContent = await collectDiag(); }
   catch (e) { $('diagBody').textContent = '诊断失败：' + e.message; }
+});
+$('diagCopyBtn').addEventListener('click', () => {
+  const txt = $('diagBody').textContent || '';
+  if (!txt || txt === '正在收集诊断…') { toast('请先点「连接诊断」生成结果', 2000); return; }
+  const done = () => toast('诊断结果已复制，可粘贴发送', 2000);
+  const fallbackCopy = () => {
+    const ta = document.createElement('textarea');
+    ta.value = txt; ta.style.position = 'fixed'; ta.style.top = '0'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) { toast('复制失败，请长按诊断文字手动复制'); }
+    if (ta.parentNode) ta.parentNode.removeChild(ta);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done).catch(fallbackCopy);
+  else fallbackCopy();
 });
 function renderMembers() {
   const body = $('memberBody');
@@ -1645,6 +1826,11 @@ function updateAudioUI() {
 function leaveRoom() {
   state.joined = false;
   clearInterval(state.ensureTimer);
+  clearInterval(state.voiceTimer);
+  if (state.voiceSend) { try { state.voiceSend.node.disconnect(); state.voiceSend.src.disconnect(); state.voiceSend.mute.disconnect(); } catch (_) {} state.voiceSend = null; }
+  if (state.voiceCtx) { try { state.voiceCtx.close(); } catch (_) {} state.voiceCtx = null; }
+  state._fallbackToasted = false;
+  state._sigDownSince = null;
   if (state.screenTrack) {
     try { state.screenTrack.onended = null; } catch (_) {}
     try { state.screenTrack.stop(); } catch (_) {}
