@@ -285,7 +285,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v20 · 2026-12-08</span>
+      <span style="color:#6c7694">应用版本 v21 · 2026-12-08</span>
     </div>
   </div>
 
@@ -1101,7 +1101,8 @@ function pickDeckFile() {
   setTimeout(() => { btn.textContent = '📂 选择课件开始播放'; }, 5000);
   const inp = document.createElement('input');
   inp.type = 'file';
-  inp.accept = '.pptx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  // 不限制 accept：部分安卓文件选择器对扩展名过滤支持差（文件被隐藏或选择无效），
+  // 改为放开全部文件，选择后按文件头魔数校验格式
   inp.style.position = 'fixed';
   inp.style.left = '0';
   inp.style.top = '0';
@@ -1133,9 +1134,15 @@ deckDrop.addEventListener('drop', (e) => {
 async function loadDeck(file) {
   if (!state.joined) return;
   if (file.size > DECK_MAX) { toast('课件过大（上限 30MB），请压缩或转 PDF'); return; }
-  const mime = /\.pdf$/i.test(file.name) ? 'pdf' : 'pptx';
   try {
     const bytes = await file.arrayBuffer();
+    // 按文件头识别格式（不依赖扩展名，手机下载的文件常无后缀）：%PDF=pdf，PK=pptx(zip)，D0CF=旧版.ppt(OLE)
+    const u8 = new Uint8Array(bytes);
+    let mime = '';
+    if (u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46) mime = 'pdf';
+    else if (u8[0] === 0x50 && u8[1] === 0x4b) mime = 'pptx';
+    else if (u8[0] === 0xd0 && u8[1] === 0xcf) { toast('旧版 .ppt 不支持播放：请在 WPS/Office 中另存为 .pptx 或导出 PDF 后重新分享', 4000); return; }
+    else { toast('不支持的课件格式：请使用 PDF 或 .pptx 文件', 4000); return; }
     state.deck = { name: file.name.slice(0, 60), mime, bytes, pages: 0, idx: 1, isPresenter: true };
     toast('正在向全体成员分发课件…', 3000);
     broadcastDeckTo(null);
@@ -1145,7 +1152,7 @@ async function loadDeck(file) {
     toast('课件播放中：全员已同步，可翻页');
   } catch (err) {
     state.deck = null;
-    toast('课件加载失败：' + (mime === 'pptx' ? '建议导出为 PDF 后重试' : '请更换文件'));
+    toast('课件加载失败：请更换文件或导出为 PDF 后重试');
   }
 }
 
@@ -1247,7 +1254,8 @@ async function renderDeck() {
       d.pages = Math.max(1, wrap.children.length);
     }
   } catch (err) {
-    stage.innerHTML = '<div class="deck-empty">课件渲染失败' + (d.mime === 'pptx' ? '，建议导出为 PDF 后重新分享' : '') + '</div>';
+    stage.innerHTML = '<div class="deck-empty">课件渲染失败' + (d.mime === 'pptx' ? '，建议导出为 PDF 后重新分享' : '') +
+      (err && err.message ? '<br><span style="font-size:12px">原因：' + String(err.message).slice(0, 80) + '</span>' : '') + '</div>';
     d.pages = d.pages || 1;
   }
   updateDeckPageNum();
