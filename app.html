@@ -127,6 +127,7 @@
   .deck-music #audioPlayer { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
   .deck-music #audioName { flex: 0 1 auto; max-width: 40%; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #audioSeek { flex: 1; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
+  #audioVol { width: 84px; flex: 0 0 auto; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
   #audioTime { font-size: 12px; color: var(--muted); min-width: 86px; text-align: right; font-variant-numeric: tabular-nums; }
   #audioToggle { width: 44px; height: 44px; font-size: 18px; border-radius: 50%; flex-shrink: 0; }
   .topic-bar .t-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -284,7 +285,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v19 · 2026-12-08</span>
+      <span style="color:#6c7694">应用版本 v20 · 2026-12-08</span>
     </div>
   </div>
 
@@ -383,6 +384,8 @@
       <button class="icon-btn" id="audioToggle">▶️</button>
       <input type="range" id="audioSeek" min="0" max="1000" value="0" />
       <span id="audioTime">0:00 / 0:00</span>
+      <span title="音量" style="flex-shrink:0">🔈</span>
+      <input type="range" id="audioVol" min="0" max="100" value="100" />
     </div>
   </div>
 </div>
@@ -899,6 +902,7 @@ function updateCount() {
 /* ---------------- 控制按钮 ---------------- */
 $('micBtn').addEventListener('click', () => {
   state.micOn = !state.micOn;
+  if (typeof _musicMutedMic !== 'undefined' && _musicMutedMic) _micBeforeMusic = state.micOn; // 音乐临时静音期间手动操作以手动为准
   state.myStream.getAudioTracks().forEach((t) => (t.enabled = state.micOn));
   setCtl($('micBtn'), state.micOn, '🎙️', '静音', '已静音');
   broadcast({ type: 'state', micOn: state.micOn, camOn: state.camOn });
@@ -1436,6 +1440,34 @@ document.querySelectorAll('[data-close]').forEach((b) =>
 
 /* ---------------- 音乐播放：本机播放 + 全员同步（16KB 分片经数据通道分发） ---------------- */
 let audioEl = null;
+let _musicMutedMic = false; // 课件音频播放中已临时静音麦克风（防外放回声叠加）
+let _micBeforeMusic = true; // 播放前的麦克风状态，停止后恢复
+/* 外放课件音频时本机麦克风会再次拾音并经语音通道回传，与清晰文件版叠加导致听不清；
+   播放中统一临时静音麦克风，停止后自动恢复 */
+function micForMusic(muting) {
+  if (muting) {
+    if (_musicMutedMic) return;
+    _musicMutedMic = true;
+    if (state.micOn && state.myStream && state.myStream.getAudioTracks().length) {
+      state.micOn = false;
+      state.myStream.getAudioTracks().forEach((t) => (t.enabled = false));
+      setCtl($('micBtn'), false, '🎙️', '静音', '已静音');
+      broadcast({ type: 'state', micOn: false, camOn: state.camOn });
+      renderMyTile();
+      toast('课件音频播放中：已临时静音麦克风防止回声，停止后自动恢复', 3000);
+    }
+  } else {
+    if (!_musicMutedMic) return;
+    _musicMutedMic = false;
+    if (_micBeforeMusic && state.myStream && state.myStream.getAudioTracks().length) {
+      state.micOn = true;
+      state.myStream.getAudioTracks().forEach((t) => (t.enabled = true));
+      setCtl($('micBtn'), true, '🎙️', '静音', '已静音');
+      broadcast({ type: 'state', micOn: true, camOn: state.camOn });
+      renderMyTile();
+    }
+  }
+}
 $('audioPickBtn').addEventListener('click', pickAudioFile);
 function syncAudioButtons() {
   const playing = audioEl && !audioEl.paused && !audioEl.ended;
@@ -1463,6 +1495,7 @@ async function startLocalAudio(file) {
   if (file.size > AUDIO_MAX) { toast('音频过大（上限 20MB），无法同步给成员'); return; }
   if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
   audioEl = new Audio(URL.createObjectURL(file));
+  audioEl.volume = ($('audioVol').value || 100) / 100;
   window.__audioEl = audioEl; // 便于自动化测试与排查
   attachAudioUi(audioEl);
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
@@ -1486,10 +1519,12 @@ function attachAudioUi(el) {
   el.addEventListener('timeupdate', updateAudioUI);
   el.addEventListener('play', () => {
     syncAudioButtons();
+    micForMusic(true);
     if (state.audioShare && state.audioShare.mine) broadcast({ type: 'audio_ctrl', action: 'play', t: el.currentTime });
   });
   el.addEventListener('pause', () => {
     syncAudioButtons();
+    micForMusic(false);
     if (state.audioShare && state.audioShare.mine && !el.ended) broadcast({ type: 'audio_ctrl', action: 'pause', t: el.currentTime });
   });
   el.addEventListener('seeked', () => {
@@ -1539,13 +1574,14 @@ function handleAudioChunk(d) {
     const blob = new Blob([bytes], { type: mime });
     if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
     audioEl = new Audio(URL.createObjectURL(blob));
+    audioEl.volume = ($('audioVol').value || 100) / 100;
     window.__audioEl = audioEl;
     attachAudioUi(audioEl);
     state.audioShare = { name: inc.name, mime: inc.mime, mine: false };
     $('audioName').textContent = inc.name;
     $('audioPlayer').style.display = 'flex';
     $('deckMusicBar').style.display = 'flex';
-    toast('音乐已就绪，跟随主讲同步播放');
+    toast('音乐已就绪，跟随主讲同步播放；若听不清晰，请按音量+键调高手机「媒体音量」（当前调的可能是通话音量）', 4000);
     if (state._pendingAudioCtrl) { const c = state._pendingAudioCtrl; state._pendingAudioCtrl = null; applyAudioCtrl(c); }
   }
 }
@@ -1564,6 +1600,7 @@ function applyAudioCtrl(d) {
   else if (d.action === 'pause') { try { audioEl.pause(); } catch (_) {} }
   else if (d.action === 'stop') {
     try { audioEl.pause(); } catch (_) {}
+    micForMusic(false);
     $('audioPlayer').style.display = 'none';
     $('deckMusicBar').style.display = 'none';
     state.audioShare = null;
@@ -1582,6 +1619,9 @@ $('audioToggle').addEventListener('click', () => {
 });
 $('audioSeek').addEventListener('input', () => {
   if (audioEl && audioEl.duration) audioEl.currentTime = audioEl.duration * ($('audioSeek').value / 1000);
+});
+$('audioVol').addEventListener('input', () => {
+  if (audioEl) audioEl.volume = $('audioVol').value / 100;
 });
 function fmtTime(s) {
   s = Math.floor(s || 0);
