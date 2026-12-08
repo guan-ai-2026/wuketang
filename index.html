@@ -284,7 +284,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v17 · 2026-12-08</span>
+      <span style="color:#6c7694">应用版本 v18 · 2026-12-08</span>
     </div>
   </div>
 
@@ -446,6 +446,8 @@ const state = {
   shareMode: null,
   deck: null,       // { name, mime, bytes, pages, idx, isPresenter, pdfDoc, pptxWrap }
   incoming: null,   // 课件接收缓冲
+  audioShare: null, // 音乐同步：主讲端 { name, mime, bytes, mine:true }；成员端 { name, mime, mine:false }
+  audioInc: null,   // 音乐接收缓冲
   peers: {},        // remoteId -> { name, slot, conn, call, stream, micOn, camOn }
   topic: '',
   joined: false,
@@ -686,6 +688,7 @@ function attachConn(conn) {
     conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
     if (state.topic) conn.send({ type: 'topic', text: state.topic });
     if (state.deck && state.deck.bytes && !state.incoming) sendDeckTo(rec); // 课件同步给新加入成员
+    if (state.audioShare && state.audioShare.mine) sendAudioTo(rec); // 音乐同步给新加入成员
     renderRemoteTile(rid);
     updateCount();
   };
@@ -781,6 +784,17 @@ function handleData(rid, d) {
     case 'deck_close':
       closeDeck(false);
       toast(rec.name + ' 结束了课件播放');
+      break;
+    case 'audio_meta':
+      if (d.size > AUDIO_MAX) return;
+      state.audioInc = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total) };
+      toast('正在接收 ' + rec.name + ' 的音乐：' + d.name + '…', 2500);
+      break;
+    case 'audio_chunk':
+      handleAudioChunk(d);
+      break;
+    case 'audio_ctrl':
+      handleAudioCtrl(d);
       break;
     case 'topic':
       setTopic(String(d.text || '').slice(0, 60), false);
@@ -1024,6 +1038,7 @@ $('shareBtn').addEventListener('click', async () => {
 /* ---------------- 课件播放（PPT / PDF 全员同步） ---------------- */
 const DECK_CHUNK = 16 * 1024;   // 16KB 分片，避开 WebRTC 数据通道单条消息上限
 const DECK_MAX = 30 * 1024 * 1024;
+const AUDIO_MAX = 20 * 1024 * 1024; // 音乐同步给成员的大小上限
 
 $('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
 // 兼容性方案：每次点击动态创建独立的文件输入框（不依赖页面隐藏控件），各浏览器通用
@@ -1343,7 +1358,7 @@ document.querySelectorAll('[data-close]').forEach((b) =>
   b.addEventListener('click', () => closeDrawers())
 );
 
-/* ---------------- 本地音频播放（首页，仅本机播放） ---------------- */
+/* ---------------- 音乐播放：本机播放 + 全员同步（16KB 分片经数据通道分发） ---------------- */
 let audioEl = null;
 $('audioPickBtn').addEventListener('click', pickAudioFile);
 function syncAudioButtons() {
@@ -1368,25 +1383,115 @@ function pickAudioFile() {
   setTimeout(() => { if (inp.parentNode) inp.parentNode.removeChild(inp); }, 300000);
   inp.click();
 }
-function startLocalAudio(file) {
+async function startLocalAudio(file) {
+  if (file.size > AUDIO_MAX) { toast('音频过大（上限 20MB），无法同步给成员'); return; }
   if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
   audioEl = new Audio(URL.createObjectURL(file));
   window.__audioEl = audioEl; // 便于自动化测试与排查
-  audioEl.addEventListener('loadedmetadata', updateAudioUI);
-  audioEl.addEventListener('timeupdate', updateAudioUI);
-  audioEl.addEventListener('play', syncAudioButtons);
-  audioEl.addEventListener('pause', syncAudioButtons);
-  audioEl.addEventListener('ended', () => {
-    syncAudioButtons();
-    $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
-    $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
-  });
-  audioEl.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
+  attachAudioUi(audioEl);
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
   $('audioPlayer').style.display = 'flex';
   $('deckMusicBar').style.display = 'flex'; // 选音乐时展开音乐栏
   $('audioToggle').textContent = '⏸';
+  // 先登记为本端音源（mine=true）再开播，确保播放事件能同步给成员
+  try {
+    const bytes = await file.arrayBuffer();
+    state.audioShare = { name: file.name.slice(0, 60), mime: file.type || 'audio/mpeg', bytes, mine: true };
+  } catch (_) { toast('音乐同步准备失败，仅本机播放'); }
   audioEl.play().catch(() => { $('audioToggle').textContent = '▶️'; toast('播放失败：该音频格式浏览器不支持'); });
+  if (state.audioShare && state.audioShare.mine) {
+    broadcastAudioTo(null);
+    toast('音乐播放中：正在同步给全体成员', 2500);
+  }
+}
+/* 统一挂接播放事件：主讲端广播控制指令，成员端仅更新界面 */
+function attachAudioUi(el) {
+  el.addEventListener('loadedmetadata', updateAudioUI);
+  el.addEventListener('timeupdate', updateAudioUI);
+  el.addEventListener('play', () => {
+    syncAudioButtons();
+    if (state.audioShare && state.audioShare.mine) broadcast({ type: 'audio_ctrl', action: 'play', t: el.currentTime });
+  });
+  el.addEventListener('pause', () => {
+    syncAudioButtons();
+    if (state.audioShare && state.audioShare.mine && !el.ended) broadcast({ type: 'audio_ctrl', action: 'pause', t: el.currentTime });
+  });
+  el.addEventListener('seeked', () => {
+    if (state.audioShare && state.audioShare.mine) broadcast({ type: 'audio_ctrl', action: 'seek', t: el.currentTime });
+  });
+  el.addEventListener('ended', () => {
+    syncAudioButtons();
+    $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
+    $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
+    const mine = state.audioShare && state.audioShare.mine;
+    state.audioShare = null;
+    if (mine) broadcast({ type: 'audio_ctrl', action: 'stop', t: 0 });
+  });
+  el.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
+}
+/* 分发音乐：与课件同机制，逐成员 16KB 分片发送 */
+async function sendAudioTo(rec) {
+  const a = state.audioShare;
+  if (!a || !a.bytes) return;
+  const buf = new Uint8Array(a.bytes);
+  const total = Math.ceil(buf.length / DECK_CHUNK);
+  sendTo(rec, { type: 'audio_meta', name: a.name, mime: a.mime, size: buf.length, total });
+  for (let seq = 0; seq < total; seq++) {
+    sendTo(rec, { type: 'audio_chunk', seq, data: buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK) });
+    if (rec.conn && rec.conn.dataChannel && rec.conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  const playing = audioEl && !audioEl.paused && !audioEl.ended;
+  sendTo(rec, { type: 'audio_ctrl', action: playing ? 'play' : 'pause', t: audioEl ? audioEl.currentTime : 0 });
+}
+function broadcastAudioTo(skipRid) {
+  Object.entries(state.peers).forEach(([rid, rec]) => { if (rid !== skipRid) sendAudioTo(rec); });
+}
+/* 成员端：接收音乐分片 */
+function handleAudioChunk(d) {
+  const inc = state.audioInc;
+  if (!inc || typeof d.seq !== 'number' || !(d.data instanceof ArrayBuffer || d.data instanceof Uint8Array)) return;
+  const u8 = d.data instanceof Uint8Array ? d.data : new Uint8Array(d.data);
+  if (!inc.parts[d.seq]) { inc.parts[d.seq] = u8; inc.got += u8.length; }
+  if (inc.got >= inc.size) {
+    const bytes = new Uint8Array(inc.size);
+    let off = 0;
+    for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), (off += inc.parts[i].length); }
+    state.audioInc = null;
+    const mime = inc.mime && inc.mime.indexOf('audio') === 0 ? inc.mime : 'audio/mpeg';
+    const blob = new Blob([bytes], { type: mime });
+    if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
+    audioEl = new Audio(URL.createObjectURL(blob));
+    window.__audioEl = audioEl;
+    attachAudioUi(audioEl);
+    state.audioShare = { name: inc.name, mime: inc.mime, mine: false };
+    $('audioName').textContent = inc.name;
+    $('audioPlayer').style.display = 'flex';
+    $('deckMusicBar').style.display = 'flex';
+    toast('音乐已就绪，跟随主讲同步播放');
+    if (state._pendingAudioCtrl) { const c = state._pendingAudioCtrl; state._pendingAudioCtrl = null; applyAudioCtrl(c); }
+  }
+}
+/* 成员端：跟随主讲端的播放/暂停/进度/停止 */
+function handleAudioCtrl(d) {
+  if (!d || typeof d !== 'object') return;
+  if (!audioEl || (state.audioShare && state.audioShare.mine)) { state._pendingAudioCtrl = d; return; } // 分片未收完先暂存
+  applyAudioCtrl(d);
+}
+function applyAudioCtrl(d) {
+  if (!audioEl) { state._pendingAudioCtrl = d; return; }
+  if (typeof d.t === 'number' && isFinite(d.t) && audioEl.duration && Math.abs(audioEl.currentTime - d.t) > 1.5) {
+    try { audioEl.currentTime = d.t; } catch (_) {}
+  }
+  if (d.action === 'play') audioEl.play().catch(() => { toast('音乐自动播放被拦截，请点 ▶️ 按钮开始'); });
+  else if (d.action === 'pause') { try { audioEl.pause(); } catch (_) {} }
+  else if (d.action === 'stop') {
+    try { audioEl.pause(); } catch (_) {}
+    $('audioPlayer').style.display = 'none';
+    $('deckMusicBar').style.display = 'none';
+    state.audioShare = null;
+  }
 }
 $('audioToggle').addEventListener('click', () => {
   if (!audioEl) return;
@@ -1425,6 +1530,12 @@ function leaveRoom() {
   state.shareMode = null;
   state.deck = null;
   state.incoming = null;
+  state.audioShare = null;
+  state.audioInc = null;
+  state._pendingAudioCtrl = null;
+  if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); audioEl = null; window.__audioEl = null; }
+  $('audioPlayer').style.display = 'none';
+  $('deckMusicBar').style.display = 'none';
   $('deckOverlay').classList.remove('show');
   $('deckStage').innerHTML = '';
   Object.keys(state.peers).forEach(removePeer);
