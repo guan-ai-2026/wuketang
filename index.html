@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v32 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v33 · 2026-12-09</span>
     </div>
   </div>
 
@@ -510,18 +510,14 @@ $('nameInput').value = localStorage.getItem('shkt-name') || '';
 const urlRoom = new URLSearchParams(location.search).get('room');
 if (urlRoom) $('codeInput').value = String(urlRoom).toUpperCase().slice(0, 6);
 
-/* 运行环境检测：微信内置浏览器对麦克风（getUserMedia）支持极不稳定，
-   多数版本无法调用麦克风 → 全员进入文字模式 → 三方无声。
-   必须引导用户切换到系统浏览器，这是微信端无法语音讨论的根本对策。 */
+/* 运行环境检测：微信内置浏览器对麦克风（getUserMedia）支持极不稳定。
+   按用户要求不再显示微信引导横幅（2026-12-09 关闭）；仅保留不支持麦克风的通用提示。
+   诊断面板仍会标注微信环境，便于排查。 */
 const IS_WECHAT = /MicroMessenger/i.test(navigator.userAgent);
 const HAS_MEDIA = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
 (function showEnvWarn() {
   const box = $('wxWarn');
-  if (IS_WECHAT) {
-    box.style.display = 'block';
-    box.innerHTML = '⚠️ 您正在<b>微信内置浏览器</b>中打开本页。微信内核多数情况下<b>无法调用麦克风</b>，语音讨论将无法进行。<br>' +
-      '<b>正确打开方式：</b>点右上角「···」→ 选择「<b>在浏览器中打开</b>」（或复制本页链接，粘贴到手机自带浏览器 / Chrome 打开），即可正常语音通话。';
-  } else if (!HAS_MEDIA) {
+  if (!IS_WECHAT && !HAS_MEDIA) {
     box.style.display = 'block';
     box.innerHTML = '⚠️ 当前浏览器不支持麦克风采集（getUserMedia），语音无法使用。<br>请改用系统自带最新浏览器或 Chrome 打开本页。';
   }
@@ -561,14 +557,12 @@ async function toggleLandscape() {
 $('orientBtn').addEventListener('click', toggleLandscape);
 
 $('createBtn').addEventListener('click', () => {
-  if (IS_WECHAT) toast('微信内语音通话大概率不可用：建议点右上角「···」→「在浏览器中打开」', 4500);
   applyLandscape();
   enterRoom(genCode());
 });
 $('joinBtn').addEventListener('click', () => {
   const code = $('codeInput').value.trim().toUpperCase();
   if (code.length !== 6) { toast('请输入 6 位课堂口令'); return; }
-  if (IS_WECHAT) toast('微信内语音通话大概率不可用：建议点右上角「···」→「在浏览器中打开」', 4500);
   applyLandscape();
   enterRoom(code);
 });
