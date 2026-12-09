@@ -7,7 +7,7 @@
 <link rel="manifest" href="manifest.json" />
 <link rel="icon" type="image/svg+xml" href="icon.svg" />
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
-<title>五人小课堂 · 生活知识讨论（最新版）</title>
+<title>最新版五人小课堂 · 生活知识讨论</title>
 <script src="vendor/peerjs.min.js"></script>
 <script>
   // 连接库自托管优先（同源必定可加载）；失败时按序回退公共 CDN
@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v29 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v30 · 2026-12-09</span>
     </div>
   </div>
 
@@ -628,7 +628,7 @@ async function start() {
   state.voiceTimer = setInterval(voiceWatchTick, 5000);
   state.joined = true;
   addChat('系统', state.name + ' 加入了课堂', true);
-  /* 新入口不注册 Service Worker：始终加载最新版，避免缓存问题 */
+  
 }
 
 /* 依次尝试占用 0~4 号席位；全部占用则课堂已满 */
@@ -1739,6 +1739,49 @@ document.querySelectorAll('[data-close]').forEach((b) =>
 let audioEl = null;
 let _musicMutedMic = false; // 课件音频播放中已临时静音麦克风（防外放回声叠加）
 let _micBeforeMusic = true; // 播放前的麦克风状态，停止后恢复
+let _audioPendingPlay = false; // play() 被自动播放策略拦截：等下一次用户手势重试
+/* 微信内置浏览器（XWeb/X5/WKWebView）播放对策：
+   ① 很多文件管理器返回 file.type 为空 → 空类型 blob 无法解码，按扩展名补 MIME；
+   ② play() 无手势会被静默拦截 → 拦截后全局监听 pointerdown/touchend/WeixinJSBridgeReady 自动重试；
+   ③ iOS 微信对未挂入 DOM 的 Audio 元素播放不可靠 → 隐藏挂载到 body */
+const AUDIO_MIME = {
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac',
+  ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg',
+  flac: 'audio/flac', weba: 'audio/webm', webm: 'audio/webm'
+};
+function mimeFromFile(name) {
+  const m = /\.([a-z0-9]{2,5})$/i.exec(name || '');
+  return (m && AUDIO_MIME[m[1].toLowerCase()]) || '';
+}
+/* 拦截型失败（NotAllowed/Abort）转入手势重试；解码型失败（NotSupported 等）按格式错误提示 */
+function tryPlay(el, opts) {
+  if (!el) return;
+  opts = opts || {};
+  const p = el.play();
+  if (p && p.catch) {
+    p.catch((e) => {
+      const name = (e && e.name) || '';
+      if (name === 'NotAllowedError' || name === 'AbortError') {
+        _audioPendingPlay = true;
+        if (!opts.quiet) toast(opts.blockMsg || '音乐播放被浏览器拦截，轻点屏幕任意位置即可开始', 3500);
+      } else if (!opts.quiet) {
+        $('audioToggle').textContent = '▶️';
+        toast('播放失败：该音频格式浏览器不支持', 4000);
+      }
+    });
+  }
+}
+function audioGestureRetry() {
+  if (!_audioPendingPlay || !audioEl) return;
+  tryPlay(audioEl, { quiet: true });
+}
+['pointerdown', 'touchend'].forEach((ev) => document.addEventListener(ev, audioGestureRetry, { passive: true, capture: true }));
+document.addEventListener('WeixinJSBridgeReady', audioGestureRetry, true);
+function mountAudio(el) {
+  if (audioEl && audioEl.parentNode) audioEl.parentNode.removeChild(audioEl);
+  el.style.display = 'none';
+  document.body.appendChild(el); // iOS 微信：元素须在 DOM 中才能可靠播放
+}
 /* 外放课件音频时本机麦克风会再次拾音并经语音通道回传，与清晰文件版叠加导致听不清；
    播放中统一临时静音麦克风，停止后自动恢复 */
 function micForMusic(muting) {
@@ -1792,9 +1835,13 @@ function pickAudioFile() {
 async function startLocalAudio(file) {
   if (file.size > AUDIO_MAX) { toast('音频过大（上限 20MB），无法同步给成员'); return; }
   if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
-  audioEl = new Audio(URL.createObjectURL(file));
+  /* 微信文件管理器常返回 file.type 为空 → 按扩展名补 MIME，确保 blob 可解码 */
+  const mime = file.type || mimeFromFile(file.name) || 'audio/mpeg';
+  const blob = file.type === mime ? file : new Blob([file], { type: mime });
+  audioEl = new Audio(URL.createObjectURL(blob));
   audioEl.volume = ($('audioVol').value || 100) / 100;
   window.__audioEl = audioEl; // 便于自动化测试与排查
+  mountAudio(audioEl);
   attachAudioUi(audioEl);
   $('audioName').textContent = file.name + '（' + (file.size / 1024 / 1024).toFixed(1) + 'MB）';
   $('audioPlayer').style.display = 'flex';
@@ -1803,9 +1850,9 @@ async function startLocalAudio(file) {
   // 先登记为本端音源（mine=true）再开播，确保播放事件能同步给成员
   try {
     const bytes = await file.arrayBuffer();
-    state.audioShare = { name: file.name.slice(0, 60), mime: file.type || 'audio/mpeg', bytes, mine: true };
+    state.audioShare = { name: file.name.slice(0, 60), mime, bytes, mine: true };
   } catch (_) { toast('音乐同步准备失败，仅本机播放'); }
-  audioEl.play().catch(() => { $('audioToggle').textContent = '▶️'; toast('播放失败：该音频格式浏览器不支持'); });
+  tryPlay(audioEl);
   if (state.audioShare && state.audioShare.mine) {
     broadcastAudioTo(null);
     toast('音乐播放中：正在同步给全体成员', 2500);
@@ -1815,6 +1862,7 @@ async function startLocalAudio(file) {
 function attachAudioUi(el) {
   el.addEventListener('loadedmetadata', updateAudioUI);
   el.addEventListener('timeupdate', updateAudioUI);
+  el.addEventListener('playing', () => { _audioPendingPlay = false; });
   el.addEventListener('play', () => {
     syncAudioButtons();
     micForMusic(true);
@@ -1873,12 +1921,13 @@ function handleAudioChunk(d) {
     let off = 0;
     for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), (off += inc.parts[i].length); }
     state.audioInc = null;
-    const mime = inc.mime && inc.mime.indexOf('audio') === 0 ? inc.mime : 'audio/mpeg';
+    const mime = inc.mime && inc.mime.indexOf('audio') === 0 ? inc.mime : (mimeFromFile(inc.name) || 'audio/mpeg');
     const blob = new Blob([bytes], { type: mime });
     if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
     audioEl = new Audio(URL.createObjectURL(blob));
     audioEl.volume = ($('audioVol').value || 100) / 100;
     window.__audioEl = audioEl;
+    mountAudio(audioEl);
     attachAudioUi(audioEl);
     state.audioShare = { name: inc.name, mime: inc.mime, mine: false };
     $('audioName').textContent = inc.name;
@@ -1899,7 +1948,7 @@ function applyAudioCtrl(d) {
   if (typeof d.t === 'number' && isFinite(d.t) && audioEl.duration && Math.abs(audioEl.currentTime - d.t) > 1.5) {
     try { audioEl.currentTime = d.t; } catch (_) {}
   }
-  if (d.action === 'play') audioEl.play().catch(() => { toast('音乐自动播放被拦截，请点 ▶️ 按钮开始'); });
+  if (d.action === 'play') tryPlay(audioEl, { blockMsg: '音乐自动播放被拦截，轻点屏幕任意位置即可开始' });
   else if (d.action === 'pause') { try { audioEl.pause(); } catch (_) {} }
   else if (d.action === 'stop') {
     try { audioEl.pause(); } catch (_) {}
@@ -1912,7 +1961,7 @@ function applyAudioCtrl(d) {
 $('audioToggle').addEventListener('click', () => {
   if (!audioEl) return;
   if (audioEl.paused) {
-    audioEl.play().catch(() => toast('播放失败'));
+    tryPlay(audioEl);
     $('audioToggle').textContent = '⏸';
   } else {
     audioEl.pause();
@@ -1958,7 +2007,7 @@ function leaveRoom() {
   state.audioShare = null;
   state.audioInc = null;
   state._pendingAudioCtrl = null;
-  if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); audioEl = null; window.__audioEl = null; }
+  if (audioEl) { try { audioEl.pause(); } catch (_) {} if (audioEl.parentNode) audioEl.parentNode.removeChild(audioEl); URL.revokeObjectURL(audioEl.src); audioEl = null; window.__audioEl = null; }
   $('audioPlayer').style.display = 'none';
   $('deckMusicBar').style.display = 'none';
   $('deckOverlay').classList.remove('show');
