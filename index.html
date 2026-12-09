@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v30 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v31 · 2026-12-09</span>
     </div>
   </div>
 
@@ -1618,6 +1618,16 @@ async function collectDiag() {
   const ms = mt && mt.getSettings ? mt.getSettings() : null;
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）'));
   lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）') + (state.voiceSend ? ' | 回声抑制压低=' + Math.round((state.voiceDuck || 1) * 100) + '%' : ''));
+  lines.push('【音乐播放】' + (audioEl
+    ? (audioEl.paused ? '已暂停' : audioEl.ended ? '已结束' : '播放中')
+      + ' 进度=' + Math.floor(audioEl.currentTime || 0) + 's/' + (isFinite(audioEl.duration) && audioEl.duration ? Math.floor(audioEl.duration) + 's' : '未知')
+      + ' 缓冲=' + audioEl.readyState + '/4'
+      + (audioEl.networkState === 2 ? ' 加载中' : '')
+      + (_audioStalls ? ' 断续次数=' + _audioStalls : ' 无断续')
+      + (state.audioShare ? (state.audioShare.mine ? ' | 本机音源（同步分发中）' : ' | 接收主讲同步') : '')
+      + (_audioPendingPlay ? ' | ⚠待手势解锁（轻点屏幕任意位置）' : '')
+    : '无')
+  );
   for (const [rid, r] of Object.entries(state.peers)) {
     const wait = r._deadSince ? '（已等待 ' + Math.round((Date.now() - r._deadSince) / 1000) + ' 秒）' : '';
     let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗' + wait) + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
@@ -1740,6 +1750,8 @@ let audioEl = null;
 let _musicMutedMic = false; // 课件音频播放中已临时静音麦克风（防外放回声叠加）
 let _micBeforeMusic = true; // 播放前的麦克风状态，停止后恢复
 let _audioPendingPlay = false; // play() 被自动播放策略拦截：等下一次用户手势重试
+let _audioStalls = 0; // 本次音频播放中的断续（waiting/stalled）次数
+let _audioStallTimer = null;
 /* 微信内置浏览器（XWeb/X5/WKWebView）播放对策：
    ① 很多文件管理器返回 file.type 为空 → 空类型 blob 无法解码，按扩展名补 MIME；
    ② play() 无手势会被静默拦截 → 拦截后全局监听 pointerdown/touchend/WeixinJSBridgeReady 自动重试；
@@ -1779,8 +1791,26 @@ function audioGestureRetry() {
 document.addEventListener('WeixinJSBridgeReady', audioGestureRetry, true);
 function mountAudio(el) {
   if (audioEl && audioEl.parentNode) audioEl.parentNode.removeChild(audioEl);
+  el.setAttribute('playsinline', '');
+  el.setAttribute('webkit-playsinline', '');
   el.style.display = 'none';
   document.body.appendChild(el); // iOS 微信：元素须在 DOM 中才能可靠播放
+}
+/* 播放断续自愈：移动 WebView 播放卡在 waiting/stalled 后常不自动恢复，
+   1.2 秒后仍未恢复（readyState<3）则原地重定位并重新触发播放；
+   seeked 事件同步容差 1.5s，原地重定位不会引发成员端重复 seek */
+function audioStallHit() {
+  const el = audioEl;
+  if (!el || el.paused || el.ended) return;
+  _audioStalls++;
+  if (_audioStallTimer) clearTimeout(_audioStallTimer);
+  _audioStallTimer = setTimeout(() => {
+    _audioStallTimer = null;
+    if (!audioEl || audioEl.paused || audioEl.ended || audioEl.readyState >= 3) return; // 已自行恢复
+    try { audioEl.currentTime = audioEl.currentTime; } catch (_) {}
+    tryPlay(audioEl, { quiet: true });
+    syncAudioButtons();
+  }, 1200);
 }
 /* 外放课件音频时本机麦克风会再次拾音并经语音通道回传，与清晰文件版叠加导致听不清；
    播放中统一临时静音麦克风，停止后自动恢复 */
@@ -1835,6 +1865,7 @@ function pickAudioFile() {
 async function startLocalAudio(file) {
   if (file.size > AUDIO_MAX) { toast('音频过大（上限 20MB），无法同步给成员'); return; }
   if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
+  _audioStalls = 0;
   /* 微信文件管理器常返回 file.type 为空 → 按扩展名补 MIME，确保 blob 可解码 */
   const mime = file.type || mimeFromFile(file.name) || 'audio/mpeg';
   const blob = file.type === mime ? file : new Blob([file], { type: mime });
@@ -1863,6 +1894,8 @@ function attachAudioUi(el) {
   el.addEventListener('loadedmetadata', updateAudioUI);
   el.addEventListener('timeupdate', updateAudioUI);
   el.addEventListener('playing', () => { _audioPendingPlay = false; });
+  el.addEventListener('waiting', audioStallHit);
+  el.addEventListener('stalled', audioStallHit);
   el.addEventListener('play', () => {
     syncAudioButtons();
     micForMusic(true);
@@ -1902,6 +1935,8 @@ async function sendAudioTo(rec) {
     sendTo(rec, { type: 'audio_chunk', seq, data: buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK) });
     if (rec.conn && rec.conn.dataChannel && rec.conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
       await new Promise((r) => setTimeout(r, 40));
+    } else if (seq % 32 === 31) {
+      await new Promise((r) => setTimeout(r, 0)); // 每 0.5MB 让出主线程，防止分发阻塞本机音乐播放
     }
   }
   const playing = audioEl && !audioEl.paused && !audioEl.ended;
@@ -1921,6 +1956,7 @@ function handleAudioChunk(d) {
     let off = 0;
     for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), (off += inc.parts[i].length); }
     state.audioInc = null;
+    _audioStalls = 0;
     const mime = inc.mime && inc.mime.indexOf('audio') === 0 ? inc.mime : (mimeFromFile(inc.name) || 'audio/mpeg');
     const blob = new Blob([bytes], { type: mime });
     if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
