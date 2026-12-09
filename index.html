@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v24 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v25 · 2026-12-09</span>
     </div>
   </div>
 
@@ -295,6 +295,9 @@
 
 <!-- ================= 房间 ================= -->
 <div id="room" class="screen">
+  <div id="micWarn" style="display:none;background:#c0392b;color:#fff;padding:8px 14px;font-size:13px;line-height:1.5;text-align:center;">
+    ⚠️ <b>未获得麦克风权限，当前为文字模式（无声音）</b>——您说的话别人听不到。请到浏览器设置允许本网站使用麦克风，然后刷新重进。
+  </div>
   <div class="topbar">
     <div class="room-code" id="roomCodeText">------</div>
     <div class="topbar-right">
@@ -609,6 +612,7 @@ async function start() {
     state.myStream = new MediaStream();
     state.camOn = false;
     state.micOn = false;
+    $('micWarn').style.display = 'block'; // 持续显示：文字模式只弹 toast 极易被忽略，导致全员无声却不自知
     toast('未获得麦克风/摄像头权限，已进入文字模式（可聊天、看课件）', 4000);
   }
   }
@@ -1079,7 +1083,7 @@ function startVoiceFallback(rec, rid) {
   }
   if (!state._fallbackToasted) {
     state._fallbackToasted = true;
-    toast('媒体直连不通，已切换为数据中继语音（建议戴耳机避免回声）', 4000);
+    toast('媒体直连不通，已切换为数据中继语音。' + (ctx && ctx.state === 'suspended' ? '请轻点屏幕任意位置开启声音；' : '') + '建议戴耳机避免回声', 6000);
   }
   renderRemoteTile(rid);
 }
@@ -1097,6 +1101,12 @@ function playVoiceFrame(rid, pcm) {
   const u8 = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm);
   if (u8.byteLength < 2) return;
   const { ctx, gain } = rec._rx;
+  if (ctx.state !== 'running') {
+    // 手机浏览器无用户手势时 AudioContext 为 suspended：帧到达但 currentTime 冻结，
+    // 若照常排程会堆积在冻结时间轴上，恢复后长时间无声。丢弃并等待点按激活。
+    rec._rx.pending = true;
+    return;
+  }
   let i16;
   try { i16 = new Int16Array(u8.buffer, u8.byteOffset, u8.byteLength >> 1); } catch (_) { return; }
   const buf = ctx.createBuffer(1, i16.length, 16000);
@@ -1105,7 +1115,7 @@ function playVoiceFrame(rid, pcm) {
   const src = ctx.createBufferSource();
   src.buffer = buf;
   const now = ctx.currentTime;
-  if (!rec._rx.nextTime || rec._rx.nextTime < now + 0.02) rec._rx.nextTime = now + 0.15; // 抖动缓冲；断流后重同步
+  if (!rec._rx.nextTime || rec._rx.nextTime < now + 0.02 || rec._rx.nextTime > now + 0.8) rec._rx.nextTime = now + 0.15; // 抖动缓冲；断流/暂停后重同步
   src.connect(gain);
   src.start(rec._rx.nextTime);
   rec._rx.nextTime += buf.duration;
@@ -1127,6 +1137,9 @@ function downsampleTo16k(f32, rate) {
 /* 媒体健康巡检：每 5 秒检查各成员音频收包增长；连续 3 轮无增长且数据通道正常 → 切换数据中继 */
 function voiceWatchTick() {
   if (!state.joined) return;
+  // 中继语音的 AudioContext 若被手机浏览器挂起（无手势创建），持续尝试恢复：
+  // 页面有过任意点按后，多数浏览器允许 resume 成功
+  if (state.voiceCtx && state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume().catch(() => {}); } catch (_) {} }
   Object.entries(state.peers).forEach(async ([rid, rec]) => {
     if (!rec.conn || !rec.conn.open) return;
     let healthy = false;
@@ -1559,8 +1572,9 @@ async function collectDiag() {
   lines.push('【浏览器】' + (IS_WECHAT ? '微信内置浏览器（语音大概率不可用！请改用系统浏览器：右上角···→在浏览器中打开）' : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState : '无（文字模式，未授权麦克风！）'));
+  lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）'));
   for (const [rid, r] of Object.entries(state.peers)) {
-    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' : '');
+    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
     const pc = r.call && r.call.peerConnection;
     if (pc) {
       s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?');
@@ -1870,6 +1884,7 @@ function leaveRoom() {
   state.joined = false;
   clearInterval(state.ensureTimer);
   clearInterval(state.voiceTimer);
+  $('micWarn').style.display = 'none';
   if (state.voiceSend) { try { state.voiceSend.node.disconnect(); state.voiceSend.src.disconnect(); state.voiceSend.mute.disconnect(); } catch (_) {} state.voiceSend = null; }
   if (state.voiceCtx) { try { state.voiceCtx.close(); } catch (_) {} state.voiceCtx = null; }
   state._fallbackToasted = false;
