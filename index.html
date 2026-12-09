@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v23 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v24 · 2026-12-09</span>
     </div>
   </div>
 
@@ -317,6 +317,7 @@
     <button class="ctl" id="deckBtn"><span class="c-ico">📄</span><span>课件</span></button>
     <button class="ctl" id="topicBtn"><span class="c-ico">📌</span><span>话题</span></button>
     <button class="ctl" id="speakerBtn"><span class="c-ico">🔊</span><span>扬声器</span></button>
+    <button class="ctl" id="orientBtn"><span class="c-ico">🔄</span><span>横屏</span></button>
     <button class="ctl hangup" id="leaveBtn"><span class="c-ico">📞</span><span>离开</span></button>
   </div>
 
@@ -520,31 +521,49 @@ const HAS_MEDIA = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMed
   }
 })();
 
-/* ---------------- 手机强制横屏 ---------------- */
-function updateLandscape() {
+/* ---------------- 横竖屏切换（手动按钮控制，不再自动强制横屏） ---------------- */
+state.forceLandscape = localStorage.getItem('shkt-landscape') === '1';
+function applyLandscape() {
   const portrait = window.innerHeight > window.innerWidth;
   const touch = window.matchMedia('(pointer: coarse)').matches;
-  document.body.classList.toggle('force-landscape', portrait && touch);
+  // 仅在用户开启横屏模式且当前物理为竖屏时才旋转；物理横屏时自然显示
+  const on = state.forceLandscape && portrait && touch;
+  document.body.classList.toggle('force-landscape', on);
+  const btn = $('orientBtn');
+  if (btn) btn.querySelector('span:last-child').textContent = state.forceLandscape ? '竖屏' : '横屏';
 }
-window.addEventListener('resize', updateLandscape);
-window.addEventListener('orientationchange', updateLandscape);
-updateLandscape();
-async function tryLockLandscape() {
-  try {
-    if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
-    if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape');
-  } catch (_) { /* iOS 等不支持时由 CSS 旋转兜底 */ }
+window.addEventListener('resize', applyLandscape);
+window.addEventListener('orientationchange', applyLandscape);
+applyLandscape();
+async function toggleLandscape() {
+  state.forceLandscape = !state.forceLandscape;
+  localStorage.setItem('shkt-landscape', state.forceLandscape ? '1' : '0');
+  if (state.forceLandscape) {
+    try {
+      if (document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen();
+      if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape');
+    } catch (_) { /* iOS 等不支持时由 CSS 旋转兜底 */ }
+  } else {
+    try {
+      if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+      if (document.fullscreenElement) await document.exitFullscreen();
+    } catch (_) {}
+  }
+  applyLandscape();
+  toast(state.forceLandscape ? '已切换为横屏模式' : '已切换为竖屏模式');
 }
+$('orientBtn').addEventListener('click', toggleLandscape);
 
 $('createBtn').addEventListener('click', () => {
   if (IS_WECHAT) toast('微信内语音通话大概率不可用：建议点右上角「···」→「在浏览器中打开」', 4500);
-  tryLockLandscape(); enterRoom(genCode());
+  applyLandscape();
+  enterRoom(genCode());
 });
 $('joinBtn').addEventListener('click', () => {
   const code = $('codeInput').value.trim().toUpperCase();
   if (code.length !== 6) { toast('请输入 6 位课堂口令'); return; }
   if (IS_WECHAT) toast('微信内语音通话大概率不可用：建议点右上角「···」→「在浏览器中打开」', 4500);
-  tryLockLandscape();
+  applyLandscape();
   enterRoom(code);
 });
 $('codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('joinBtn').click(); });
