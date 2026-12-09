@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v25 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v26 · 2026-12-09</span>
     </div>
   </div>
 
@@ -342,6 +342,7 @@
     <div class="drawer-head"><span>👥 课堂成员</span><button class="icon-btn" data-close="memberDrawer">✕</button></div>
     <div class="drawer-body" id="memberBody"></div>
     <div style="padding:10px;border-top:1px solid #232842;flex-shrink:0">
+      <button class="btn btn-ghost" id="rebuildBtn" type="button">⚡ 重建连接（长时间连不上时点这里）</button>
       <button class="btn btn-ghost" id="diagBtn" type="button">🔧 连接诊断（听不到声音时点这里）</button>
       <button class="btn btn-ghost" id="diagCopyBtn" type="button" style="margin-left:8px">📋 复制诊断结果</button>
       <div id="diagBody" style="margin-top:10px;font-size:12px;color:var(--muted);white-space:pre-wrap;font-family:monospace;line-height:1.6"></div>
@@ -490,6 +491,7 @@ function iceConfig() {
   return {
     iceServers: [
       { urls: 'stun:stun.qq.com:3478' },
+      { urls: 'stun:stun.miwifi.com:3478' },
       { urls: 'stun:global.stun.twilio.com:3478' },
       { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.l.google.com:19302' },
@@ -699,6 +701,23 @@ function ensureMesh() {
     state._sigDownSince = state._sigDownSince || Date.now();
     if (Date.now() - state._sigDownSince > 15000) { rebuildSignal(); return; }
   } else state._sigDownSince = null;
+  /* 升级自愈：某成员通道持续 45 秒未打通（信令在但握手反复失败）时，
+     整体重建信令席位——单纯重拨在半开/坏会话上会无限失败 */
+  let anyDead = false;
+  for (let j = 0; j < MAX_PEERS; j++) {
+    if (j === state.slot) continue;
+    const rid = peerIdFor(state.code, j);
+    const rec = state.peers[rid];
+    if (rec && !(rec.conn && rec.conn.open)) {
+      rec._deadSince = rec._deadSince || Date.now();
+      if (Date.now() - rec._deadSince > 45000) anyDead = true;
+    } else if (rec) rec._deadSince = null;
+  }
+  if (anyDead && (!state._lastRebuild || Date.now() - state._lastRebuild > 60000)) {
+    state._lastRebuild = Date.now();
+    rebuildSignal();
+    return;
+  }
   for (let j = 0; j < MAX_PEERS; j++) {
     if (j === state.slot) continue;
     const rid = peerIdFor(state.code, j);
@@ -1570,11 +1589,13 @@ document.addEventListener('pointerdown', () => {
 async function collectDiag() {
   const lines = [];
   lines.push('【浏览器】' + (IS_WECHAT ? '微信内置浏览器（语音大概率不可用！请改用系统浏览器：右上角···→在浏览器中打开）' : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
+  lines.push('【我的席位】' + (state.slot >= 0 ? '第 ' + (state.slot + 1) + ' 位，信令' + (state.peer && state.peer.open ? '正常 ✓' : '异常') : '未进房'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState : '无（文字模式，未授权麦克风！）'));
   lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）'));
   for (const [rid, r] of Object.entries(state.peers)) {
-    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗') + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
+    const wait = r._deadSince ? '（已等待 ' + Math.round((Date.now() - r._deadSince) / 1000) + ' 秒）' : '';
+    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗' + wait) + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
     const pc = r.call && r.call.peerConnection;
     if (pc) {
       s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?');
@@ -1608,6 +1629,11 @@ async function collectDiag() {
   }
   return lines.join('\n');
 }
+$('rebuildBtn').addEventListener('click', () => {
+  toast('正在重建课堂连接…', 3000);
+  state._lastRebuild = Date.now();
+  rebuildSignal();
+});
 $('diagBtn').addEventListener('click', async () => {
   $('diagBody').textContent = '正在收集诊断…';
   try { $('diagBody').textContent = await collectDiag(); }
