@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v31 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v32 · 2026-12-09</span>
     </div>
   </div>
 
@@ -784,10 +784,15 @@ function attachConn(conn) {
     conn.send({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic });
     conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
     if (state.topic) conn.send({ type: 'topic', text: state.topic });
-    if (state.deck && state.deck.bytes && !state.incoming) sendDeckTo(rec); // 课件同步给新加入成员
-    if (state.audioShare && state.audioShare.mine) sendAudioTo(rec); // 音乐同步给新加入成员
+    if (state.deck && state.deck.bytes && !state.incoming && !rec._deckSent) { rec._deckSent = true; sendDeckTo(rec); } // 课件同步给新加入成员
+    if (state.audioShare && state.audioShare.mine && !rec._audioSent) { rec._audioSent = true; sendAudioTo(rec); } // 音乐同步给新加入成员
     renderRemoteTile(rid);
     updateCount();
+    /* 半开连接看门狗：通道"打开"但开场 hello 双向丢失（对端实际不通）→ 9 秒后清除重拨 */
+    rec._helloWatch = setTimeout(() => {
+      const r = state.peers[rid];
+      if (r && r.conn === conn && !r._helloed) { try { conn.close(); } catch (_) {} removePeer(rid); }
+    }, 9000);
   };
   // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
   const openWatch = setTimeout(() => {
@@ -863,12 +868,17 @@ function handleData(rid, d) {
   switch (d.type) {
     case 'hello':
       rec.name = String(d.name || rec.name).slice(0, 12);
+      rec._helloed = true;
+      if (rec._helloWatch) { clearTimeout(rec._helloWatch); rec._helloWatch = null; }
       rec.micOn = d.micOn !== false;
       rec.camOn = d.camOn !== false;
       if (d.topic && !state.topic) setTopic(d.topic, false);
       addChat('系统', rec.name + ' 加入了课堂', true);
       renderRemoteTile(rid);
       updateCount();
+      /* 对方通道打通后补发课件/音乐（onConnOpen 的发送可能因半开连接丢失） */
+      if (state.deck && state.deck.bytes && !state.incoming && !rec._deckSent) { rec._deckSent = true; sendDeckTo(rec); }
+      if (state.audioShare && state.audioShare.mine && !rec._audioSent) { rec._audioSent = true; sendAudioTo(rec); }
       break;
     case 'state':
       rec.micOn = d.micOn !== false;
@@ -1896,6 +1906,15 @@ function attachAudioUi(el) {
   el.addEventListener('playing', () => { _audioPendingPlay = false; });
   el.addEventListener('waiting', audioStallHit);
   el.addEventListener('stalled', audioStallHit);
+  /* 主讲端周期进度广播（每 2 秒）：成员端漂移超阈值自动拉齐，保证多端同步 */
+  el.addEventListener('timeupdate', () => {
+    if (!(state.audioShare && state.audioShare.mine) || el.paused || el.ended) return;
+    const now = Date.now();
+    if (!el._lastTimeSync || now - el._lastTimeSync > 2000) {
+      el._lastTimeSync = now;
+      broadcast({ type: 'audio_ctrl', action: 'time', t: el.currentTime });
+    }
+  });
   el.addEventListener('play', () => {
     syncAudioButtons();
     micForMusic(true);
@@ -1981,11 +2000,23 @@ function handleAudioCtrl(d) {
 }
 function applyAudioCtrl(d) {
   if (!audioEl) { state._pendingAudioCtrl = d; return; }
-  if (typeof d.t === 'number' && isFinite(d.t) && audioEl.duration && Math.abs(audioEl.currentTime - d.t) > 1.5) {
+  /* 元数据未就绪（duration 未知）时 seek 必失败：挂起指令等 loadedmetadata 后重新应用 */
+  if (typeof d.t === 'number' && isFinite(d.t) && (!audioEl.duration || !isFinite(audioEl.duration))) {
+    audioEl.addEventListener('loadedmetadata', () => applyAudioCtrl(d), { once: true });
+    return;
+  }
+  /* 周期校准（time）容差放宽到 2.5 秒防抖动；play/pause/seek 显式操作保持 1.5 秒 */
+  const tol = d.action === 'time' ? 2.5 : 1.5;
+  if (typeof d.t === 'number' && isFinite(d.t) && audioEl.duration && Math.abs(audioEl.currentTime - d.t) > tol) {
     try { audioEl.currentTime = d.t; } catch (_) {}
   }
   if (d.action === 'play') tryPlay(audioEl, { blockMsg: '音乐自动播放被拦截，轻点屏幕任意位置即可开始' });
   else if (d.action === 'pause') { try { audioEl.pause(); } catch (_) {} }
+  else if (d.action === 'time') {
+    /* 主讲仅在播放中广播进度 → 成员端应处于播放状态：
+       覆盖 play() 被 seek 中断（AbortError）与被拦截暂停两种失步场景 */
+    tryPlay(audioEl, { quiet: true });
+  }
   else if (d.action === 'stop') {
     try { audioEl.pause(); } catch (_) {}
     micForMusic(false);
