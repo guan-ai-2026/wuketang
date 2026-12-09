@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v28 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v29 · 2026-12-09</span>
     </div>
   </div>
 
@@ -1773,7 +1773,8 @@ function syncAudioButtons() {
 function pickAudioFile() {
   const inp = document.createElement('input');
   inp.type = 'file';
-  inp.accept = 'audio/*,.mp3,.wav,.m4a,.flac,.aac,.ogg';
+  /* 不设 accept 过滤：部分安卓文件管理器对类型过滤支持差会隐藏文件/选择无效；
+     显示所有文件，由 startLocalAudio 尝试播放并给出明确错误提示 */
   inp.style.position = 'fixed';
   inp.style.left = '0';
   inp.style.top = '0';
@@ -1835,7 +1836,12 @@ function attachAudioUi(el) {
     state.audioShare = null;
     if (mine) broadcast({ type: 'audio_ctrl', action: 'stop', t: 0 });
   });
-  el.addEventListener('error', () => toast('播放失败：该音频格式浏览器不支持'));
+  el.addEventListener('error', () => {
+    $('audioPlayer').style.display = 'none';
+    $('deckMusicBar').style.display = 'none';
+    state.audioShare = null;
+    toast('该格式本浏览器无法播放。支持：MP3 / WAV / M4A / AAC / OGG / FLAC；WMA、APE 等请先用格式工厂等工具转为 MP3', 6000);
+  });
 }
 /* 分发音乐：与课件同机制，逐成员 16KB 分片发送 */
 async function sendAudioTo(rec) {
