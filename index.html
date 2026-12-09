@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v26 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v27 · 2026-12-09</span>
     </div>
   </div>
 
@@ -1065,14 +1065,32 @@ function startVoiceSend() {
     const node = ctx.createScriptProcessor(4096, 1, 1);
     const mute = ctx.createGain();
     mute.gain.value = 0; // ScriptProcessor 需连到 destination 才运行；零增益避免回授
+    /* 回声抑制（半双工压低）：中继语音绕过了浏览器 AEC，外放时对方声音会被
+       麦克风拾回传出去形成回声。检测本机正在播放的远端中继音频电平，
+       超过阈值时把本端发送压低到 12%（约 -18dB），静音时自动恢复正常。 */
+    state.voiceDuck = 1;
     node.onaudioprocess = (e) => {
       if (!state.micOn) return;
       const f32 = e.inputBuffer.getChannelData(0);
       const out = downsampleTo16k(f32, ctx.sampleRate);
       if (!out.length) return;
+      // 远端播放电平检测：取所有中继接收端口的峰值 RMS
+      let remote = 0;
+      Object.values(state.peers).forEach((r) => {
+        if (r._rx && r._rx.an) {
+          try {
+            r._rx.an.getFloatTimeDomainData(r._rx.buf);
+            let sum = 0;
+            for (let i = 0; i < r._rx.buf.length; i++) sum += r._rx.buf[i] * r._rx.buf[i];
+            remote = Math.max(remote, Math.sqrt(sum / r._rx.buf.length));
+          } catch (_) {}
+        }
+      });
+      const target = remote > 0.02 ? 0.12 : 1;
+      state.voiceDuck += (target - state.voiceDuck) * 0.3; // 平滑压低/恢复，避免突兀
       const i16 = new Int16Array(out.length);
       for (let i = 0; i < out.length; i++) {
-        const v = Math.max(-1, Math.min(1, out[i]));
+        const v = Math.max(-1, Math.min(1, out[i] * state.voiceDuck));
         i16[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
       }
       Object.entries(state.peers).forEach(([rid, rec]) => {
@@ -1098,11 +1116,15 @@ function startVoiceFallback(rec, rid) {
     const gain = ctx.createGain();
     gain.gain.value = state.speakerOn ? 1 : 0;
     gain.connect(ctx.destination);
-    rec._rx = { ctx, gain, nextTime: 0 };
+    // 电平检测端口：供发送端回声抑制（半双工压低）读取本机正在播放的远端声音
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    gain.connect(an);
+    rec._rx = { ctx, gain, nextTime: 0, an, buf: new Float32Array(an.fftSize) };
   }
   if (!state._fallbackToasted) {
     state._fallbackToasted = true;
-    toast('媒体直连不通，已切换为数据中继语音。' + (ctx && ctx.state === 'suspended' ? '请轻点屏幕任意位置开启声音；' : '') + '建议戴耳机避免回声', 6000);
+    toast('媒体直连不通，已切换为数据中继语音（已开启回声抑制，对方讲话时您的话筒自动压低；戴耳机效果最佳）' + (ctx && ctx.state === 'suspended' ? '。请轻点屏幕任意位置开启声音' : ''), 6000);
   }
   renderRemoteTile(rid);
 }
@@ -1591,8 +1613,9 @@ async function collectDiag() {
   lines.push('【浏览器】' + (IS_WECHAT ? '微信内置浏览器（语音大概率不可用！请改用系统浏览器：右上角···→在浏览器中打开）' : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
   lines.push('【我的席位】' + (state.slot >= 0 ? '第 ' + (state.slot + 1) + ' 位，信令' + (state.peer && state.peer.open ? '正常 ✓' : '异常') : '未进房'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
-  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState : '无（文字模式，未授权麦克风！）'));
-  lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）'));
+  const ms = mt && mt.getSettings ? mt.getSettings() : null;
+  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）'));
+  lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）') + (state.voiceSend ? ' | 回声抑制压低=' + Math.round((state.voiceDuck || 1) * 100) + '%' : ''));
   for (const [rid, r] of Object.entries(state.peers)) {
     const wait = r._deadSince ? '（已等待 ' + Math.round((Date.now() - r._deadSince) / 1000) + ' 秒）' : '';
     let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗' + wait) + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
