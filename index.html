@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v27 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v28 · 2026-12-09</span>
     </div>
   </div>
 
@@ -381,6 +381,7 @@
     <span class="deck-page" id="deckPageNum"></span>
     <button class="btn btn-ghost deck-page-btn" id="deckPrev" type="button">◀</button>
     <button class="btn btn-primary deck-page-btn" id="deckNext" type="button">▶</button>
+    <button class="icon-btn" id="deckOrientBtn" title="横屏/竖屏">🔄</button>
     <button class="icon-btn" id="deckMusicBarBtn" title="音乐控制">🎵</button>
     <button class="icon-btn" id="deckCloseBtn">✕</button>
   </div>
@@ -1340,6 +1341,7 @@ $('deckFile').addEventListener('change', (e) => {
 $('deckOpenBtn').addEventListener('click', () => { if (state.deck) gotoDeck(state.deck.idx || 1, false); });
 $('deckStopBtn').addEventListener('click', () => closeDeck(true));
 $('deckCloseBtn').addEventListener('click', () => $('deckOverlay').classList.remove('show'));
+$('deckOrientBtn').addEventListener('click', toggleLandscape); // 课件播放层内也可切换横竖屏（控制栏被遮时使用）
 $('deckMusicBarBtn').addEventListener('click', () => {
   const bar = $('deckMusicBar');
   bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
