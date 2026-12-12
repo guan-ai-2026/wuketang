@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v33 · 2026-12-09</span>
+      <span style="color:#6c7694">应用版本 v34 · 2026-12-12</span>
     </div>
   </div>
 
@@ -296,7 +296,7 @@
 <!-- ================= 房间 ================= -->
 <div id="room" class="screen">
   <div id="micWarn" style="display:none;background:#c0392b;color:#fff;padding:8px 14px;font-size:13px;line-height:1.5;text-align:center;">
-    ⚠️ <b>未获得麦克风权限，当前为文字模式（无声音）</b>——您说的话别人听不到。请到浏览器设置允许本网站使用麦克风，然后刷新重进。
+    ⚠️ <b>未获得麦克风权限，当前为文字模式（无声音）</b>——您说的话别人听不到。<b>轻点此处或屏幕任意位置</b>可重试开启。若多次失败：手机「设置→应用→微信→权限→麦克风」设为允许；或右上角「···」→「在浏览器中打开」。
   </div>
   <div class="topbar">
     <div class="room-code" id="roomCodeText">------</div>
@@ -606,11 +606,12 @@ async function start() {
       toast('未获得摄像头权限，已切换为纯语音模式');
   } catch (e2) {
     // 不再退出课堂：以"文字模式"进入（可聊天、查看课件，无音视频）
+    state._micErr = { name: (e2 && e2.name) || '?', msg: String((e2 && e2.message) || '').slice(0, 100) };
     state.myStream = new MediaStream();
     state.camOn = false;
     state.micOn = false;
     $('micWarn').style.display = 'block'; // 持续显示：文字模式只弹 toast 极易被忽略，导致全员无声却不自知
-    toast('未获得麦克风/摄像头权限，已进入文字模式（可聊天、看课件）', 4000);
+    toast('未获得麦克风权限，已进入文字模式：轻点屏幕可重试开启', 4000);
   }
   }
   renderMyTile();
@@ -624,6 +625,40 @@ async function start() {
   addChat('系统', state.name + ' 加入了课堂', true);
   
 }
+
+/* ---------------- 文字模式麦克风重试（微信采流常需用户手势且权限不持久） ----------------
+   微信 XWeb/X5 对 getUserMedia 的典型行为：首次调用被静默拒绝、权限不持久化、
+   部分版本需真实手势后才允许。策略：轻点屏幕自动重试（限 5 次、4 秒冷却），
+   成功后补挂媒体流并重拨通话；诊断面板记录失败类型供真机排查。 */
+state._micRetries = 0;
+state._micErr = null;
+async function retryMic() {
+  if (!state.joined || !HAS_MEDIA) return;
+  if (state.myStream && state.myStream.getAudioTracks().length) return; // 已有麦克风
+  if (state._micRetries >= 5) return;
+  const now = Date.now();
+  if (state._micLastTry && now - state._micLastTry < 4000) return;
+  state._micLastTry = now;
+  state._micRetries++;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    state.myStream = stream;
+    state.micOn = true;
+    state._micErr = null;
+    $('micWarn').style.display = 'none';
+    setCtl($('micBtn'), true, '🎙️', '静音', '已静音');
+    broadcast({ type: 'state', micOn: true, camOn: state.camOn });
+    renderMyTile();
+    toast('麦克风已开启，正在接通语音通话…', 3000);
+    // 重建媒体通话：此前以文字模式进入，对端无本端流
+    Object.entries(state.peers).forEach(([rid, rec]) => { if (rec.call) { try { rec.call.close(); } catch (_) {} rec.call = null; rec.stream = null; } });
+    ensureMesh();
+  } catch (e) {
+    state._micErr = { name: (e && e.name) || '?', msg: String((e && e.message) || '').slice(0, 100) };
+  }
+}
+document.addEventListener('pointerdown', retryMic, { passive: true });
+$('micWarn').addEventListener('click', () => { state._micLastTry = 0; retryMic(); });
 
 /* 依次尝试占用 0~4 号席位；全部占用则课堂已满 */
 function claimSlot() {
@@ -1616,11 +1651,15 @@ document.addEventListener('pointerdown', () => {
 /* 连接诊断：真机上排查"听不到讲话"——显示 ICE 打洞结果与音频轨道/播放器状态 */
 async function collectDiag() {
   const lines = [];
-  lines.push('【浏览器】' + (IS_WECHAT ? '微信内置浏览器（语音大概率不可用！请改用系统浏览器：右上角···→在浏览器中打开）' : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
+  const wxVer = (navigator.userAgent.match(/MicroMessenger\/([\d.]+)/) || [])[1];
+  const isXWeb = /xweb/i.test(navigator.userAgent);
+  lines.push('【浏览器】' + (IS_WECHAT
+    ? '微信内置浏览器' + (wxVer ? ' ' + wxVer : '') + (isXWeb ? '/XWeb' : '') + (HAS_MEDIA ? '（有采流接口，权限不稳定）' : '（无采流接口！）') + ' | 备用：右上角···→在浏览器中打开'
+    : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
   lines.push('【我的席位】' + (state.slot >= 0 ? '第 ' + (state.slot + 1) + ' 位，信令' + (state.peer && state.peer.open ? '正常 ✓' : '异常') : '未进房'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   const ms = mt && mt.getSettings ? mt.getSettings() : null;
-  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）'));
+  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）' + (state._micErr ? ' 失败类型=' + state._micErr.name + ' 重试=' + state._micRetries + '/5' : '')));
   lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）') + (state.voiceSend ? ' | 回声抑制压低=' + Math.round((state.voiceDuck || 1) * 100) + '%' : ''));
   lines.push('【音乐播放】' + (audioEl
     ? (audioEl.paused ? '已暂停' : audioEl.ended ? '已结束' : '播放中')
