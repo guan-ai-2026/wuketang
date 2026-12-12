@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v34 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v35 · 2026-12-12</span>
     </div>
   </div>
 
@@ -500,6 +500,7 @@ function iceConfig() {
       { urls: 'turn:openrelay.metered.ca:80?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
       { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+      { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
     ],
     sdpSemantics: 'unified-plan',
   };
@@ -623,7 +624,24 @@ async function start() {
   state.voiceTimer = setInterval(voiceWatchTick, 5000);
   state.joined = true;
   addChat('系统', state.name + ' 加入了课堂', true);
+  testTurn(); // 后台探测 TURN 中继可达性（诊断用，不阻塞进房）
   
+}
+
+/* TURN 中继可达性探测：5 秒内收集到 relay 候选即中继可用；
+   真机诊断显示 relay=0 时可判定"中继不可达"（网络封禁 UDP+TCP），与"打洞失败"区分 */
+function testTurn() {
+  try {
+    const pc = new RTCPeerConnection(iceConfig());
+    pc.createDataChannel('t');
+    let relay = 0;
+    pc.onicecandidate = (e) => { if (e.candidate && e.candidate.type === 'relay') relay++; };
+    pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {});
+    setTimeout(() => {
+      state._turnTest = { relay, done: true, ts: Date.now() };
+      try { pc.close(); } catch (_) {}
+    }, 5000);
+  } catch (_) { state._turnTest = { relay: 0, done: true, ts: Date.now() }; }
 }
 
 /* ---------------- 文字模式麦克风重试（微信采流常需用户手势且权限不持久） ----------------
@@ -1657,6 +1675,9 @@ async function collectDiag() {
     ? '微信内置浏览器' + (wxVer ? ' ' + wxVer : '') + (isXWeb ? '/XWeb' : '') + (HAS_MEDIA ? '（有采流接口，权限不稳定）' : '（无采流接口！）') + ' | 备用：右上角···→在浏览器中打开'
     : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
   lines.push('【我的席位】' + (state.slot >= 0 ? '第 ' + (state.slot + 1) + ' 位，信令' + (state.peer && state.peer.open ? '正常 ✓' : '异常') : '未进房'));
+  lines.push('【中继探测】' + (state._turnTest
+    ? (state._turnTest.relay > 0 ? 'TURN 可达（中继候选 ' + state._turnTest.relay + ' 个）✓' : 'TURN 不可达（未收集到中继候选）——当前网络封禁了中继端口，多端互连大概率失败')
+    : '探测中…'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   const ms = mt && mt.getSettings ? mt.getSettings() : null;
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）' + (state._micErr ? ' 失败类型=' + state._micErr.name + ' 重试=' + state._micRetries + '/5' : '')));
@@ -1676,7 +1697,12 @@ async function collectDiag() {
     let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗' + wait) + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
     const pc = r.call && r.call.peerConnection;
     if (pc) {
-      s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?');
+      let relayCand = 0;
+      try {
+        const st0 = await pc.getStats();
+        st0.forEach((rep) => { if (rep.type === 'local-candidate' && rep.candidateType === 'relay') relayCand++; });
+      } catch (_) {}
+      s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?') + ' 收集=' + (pc.iceGatheringState || '?') + ' TURN候选=' + relayCand;
       try {
         const stats = await pc.getStats();
         let pair = null;
