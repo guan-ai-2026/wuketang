@@ -119,10 +119,13 @@
   }
   .deck-drop.dragover { border-color: var(--accent); color: var(--text); background: rgba(79,124,255,.08); }
 
-  /* ---------- 课件播放层底部音乐控制 ---------- */
+  /* ---------- 音乐控制条：全局浮动，主房间与课件层均可唤出 ---------- */
   .deck-music {
-    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
-    padding: 8px 14px; border-top: 1px solid var(--line); background: var(--panel);
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px calc(8px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--line); background: var(--panel);
+    box-shadow: 0 -6px 18px rgba(0, 0, 0, .35);
   }
   .deck-music #audioPlayer { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
   .deck-music #audioName { flex: 0 1 auto; max-width: 40%; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -287,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v36 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v37 · 2026-12-12</span>
     </div>
   </div>
 
@@ -318,6 +321,7 @@
     <button class="ctl on" id="camBtn"><span class="c-ico">📷</span><span>关闭摄像头</span></button>
     <button class="ctl" id="screenBtn"><span class="c-ico">🖥️</span><span>共享屏幕</span></button>
     <button class="ctl" id="deckBtn"><span class="c-ico">📄</span><span>课件</span></button>
+    <button class="ctl" id="musicBtn"><span class="c-ico">🎵</span><span>音乐</span></button>
     <button class="ctl" id="topicBtn"><span class="c-ico">📌</span><span>话题</span></button>
     <button class="ctl" id="speakerBtn"><span class="c-ico">🔊</span><span>扬声器</span></button>
     <button class="ctl" id="orientBtn"><span class="c-ico">🔄</span><span>横屏</span></button>
@@ -386,17 +390,20 @@
     <button class="icon-btn" id="deckCloseBtn">✕</button>
   </div>
   <div class="deck-stage" id="deckStage"></div>
-  <div class="deck-music" id="deckMusicBar" style="display:none">
-    <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 选择音乐</button>
-    <div id="audioPlayer" style="display:none">
-      <span id="audioName"></span>
-      <button class="icon-btn" id="audioToggle">▶️</button>
-      <input type="range" id="audioSeek" min="0" max="1000" value="0" />
-      <span id="audioTime">0:00 / 0:00</span>
-      <span title="音量" style="flex-shrink:0">🔈</span>
-      <input type="range" id="audioVol" min="0" max="100" value="100" />
-    </div>
+</div>
+
+<!-- 音乐控制条：全局浮动（主控制栏 🎵 / 课件层 🎵 均可唤出） -->
+<div class="deck-music" id="deckMusicBar" style="display:none">
+  <button class="btn btn-ghost" id="audioPickBtn" type="button">🎵 选择音乐</button>
+  <div id="audioPlayer" style="display:none">
+    <span id="audioName"></span>
+    <button class="icon-btn" id="audioToggle">▶️</button>
+    <input type="range" id="audioSeek" min="0" max="1000" value="0" />
+    <span id="audioTime">0:00 / 0:00</span>
+    <span title="音量" style="flex-shrink:0">🔈</span>
+    <input type="range" id="audioVol" min="0" max="100" value="100" />
   </div>
+  <button class="icon-btn" id="musicBarClose" title="收起音乐条">✕</button>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -1193,6 +1200,13 @@ $('deckMusicBarBtn').addEventListener('click', () => {
   const bar = $('deckMusicBar');
   bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
 });
+/* 主控制栏 🎵：未选音乐直接弹出文件选择器；已选音乐则收起/唤出控制条 */
+$('musicBtn').addEventListener('click', () => {
+  const bar = $('deckMusicBar');
+  if (!audioEl) { pickAudioFile(); return; }
+  bar.style.display = bar.style.display === 'none' ? 'flex' : 'none';
+});
+$('musicBarClose').addEventListener('click', () => { $('deckMusicBar').style.display = 'none'; });
 $('deckPrev').addEventListener('click', () => gotoDeck(Math.max(1, (state.deck ? state.deck.idx : 1) - 1), true));
 $('deckNext').addEventListener('click', () => gotoDeck(Math.min(state.deck ? state.deck.pages : 1, (state.deck ? state.deck.idx : 1) + 1), true));
 
@@ -1796,6 +1810,13 @@ function teardownRemoteMusic(rec) {
   }
 }
 /* 统一挂接播放事件：主讲端控制本机播放，成员端经音轨实时跟随 */
+/* 释放音频元素：暂停、移出 DOM、回收 blob URL、清空全局引用 */
+function releaseAudioEl(el) {
+  try { el.pause(); } catch (_) {}
+  if (el.parentNode) el.parentNode.removeChild(el);
+  try { URL.revokeObjectURL(el.src); } catch (_) {}
+  if (audioEl === el) { audioEl = null; window.__audioEl = null; }
+}
 function attachAudioUi(el) {
   el.addEventListener('loadedmetadata', updateAudioUI);
   el.addEventListener('timeupdate', updateAudioUI);
@@ -1814,14 +1835,18 @@ function attachAudioUi(el) {
     syncAudioButtons();
     $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
     $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
+    $('audioName').textContent = ''; // 清残留曲名（音乐条为全局浮动，残留会误导）
     state.audioShare = null;
     unpublishMusicTrack();
+    releaseAudioEl(el); // 释放元素与 blob URL：结束状态等同于未选曲，再点 🎵 可直接选新曲
   });
   el.addEventListener('error', () => {
     $('audioPlayer').style.display = 'none';
     $('deckMusicBar').style.display = 'none';
+    $('audioName').textContent = '';
     state.audioShare = null;
     unpublishMusicTrack();
+    releaseAudioEl(el);
     toast('该格式本浏览器无法播放。支持：MP3 / WAV / M4A / AAC / OGG / FLAC；WMA、APE 等请先用格式工厂等工具转为 MP3', 6000);
   });
 }
