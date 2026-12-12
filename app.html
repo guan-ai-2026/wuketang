@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v37 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v38 · 2026-12-12</span>
     </div>
   </div>
 
@@ -730,7 +730,7 @@ async function joinLK() {
       if (!state.joined || !state.room) { clearInterval(state._syncTimer); return; }
       const allHelloed = room.remoteParticipants.length > 0 && room.remoteParticipants.every((p) => state.peers[p.identity] && state.peers[p.identity]._helloed);
       lkSend({ type: 'sync_req' }, null);
-      if (allHelloed || ++syncCount >= 15) clearInterval(state._syncTimer);
+      if (allHelloed || ++syncCount >= 30) clearInterval(state._syncTimer); // 60 秒窗口：弱网下行就绪较慢时仍可触发课件补发
     }, 2000);
     updateCount();
     return true;
@@ -927,6 +927,23 @@ function handleData(rid, d) {
       break;
     case 'deck_ack':
       rec._deckAcked = true; // 对端已收到课件元数据，停止重发
+      break;
+    case 'deck_req':
+      /* 接收端缺片自愈：按缺失序号节奏补发（防叠加会话） */
+      if (state.deck && state.deck.bytes && Array.isArray(d.missing) && d.missing.length && !rec._deckReqBusy) {
+        const rbuf = new Uint8Array(state.deck.bytes);
+        const rtotal = Math.ceil(rbuf.length / DECK_CHUNK);
+        /* 只补初发已发过的片：初发途中的片由初发自然送达，避免巨型重复补发会话挤占全局队列 */
+        const sentTo = rec._deckSentTo;
+        const seqs = d.missing.filter((s) => Number.isInteger(s) && s >= 0 && s < rtotal && s <= (sentTo || -1)).slice(0, 500);
+        if (seqs.length) {
+          rec._deckReqBusy = true;
+          pacedChunks(rbuf, seqs, rec, 600).finally(() => { rec._deckReqBusy = false; });
+        }
+      }
+      break;
+    case 'deck_done':
+      if (!rec._deckDone) { rec._deckDone = true; toast('✓ ' + rec.name + ' 已收到课件', 2500); }
       break;
     case 'state':
       rec.micOn = d.micOn !== false;
@@ -1285,16 +1302,45 @@ async function loadDeck(file) {
 async function sendDeckTo(rec) {
   const d = state.deck;
   if (!d || !d.bytes) return;
-  const buf = new Uint8Array(d.bytes);
-  const total = Math.ceil(buf.length / DECK_CHUNK);
-  sendTo(rec, { type: 'deck_meta', name: d.name, mime: d.mime, size: buf.length, total });
-  /* 批量节流：每 256 片（约 1MB）让出主线程一次。逐片 await 会被后台页
-     定时器节流（最低 1 秒/次）拖慢百倍；批量灌入由服务端按自身速率下发 */
-  for (let seq = 0; seq < total; seq++) {
-    lkSendChunk('deck', seq, buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK), rec);
-    if (seq % 256 === 255) await new Promise((r) => setTimeout(r, 1200));
-  }
-  sendTo(rec, { type: 'deck_goto', idx: d.idx });
+  if (rec._deckSending) return; // 发送会话进行中勿叠加（sync_req 周期触发防重）
+  rec._deckSending = true;
+  try {
+    const buf = new Uint8Array(d.bytes);
+    const total = Math.ceil(buf.length / DECK_CHUNK);
+    sendTo(rec, { type: 'deck_meta', name: d.name, mime: d.mime, size: buf.length, total });
+    toast('课件同步中…成员端接收完成后会提示', 2500);
+    /* 分批节奏发送：8 片(32KB)/600ms ≈ 53KB/s，贴近免费云端点实测上限(约60KB/s)。
+       瞬时批量灌入会触发云端缓冲溢出、分片被静默丢弃（lk_bench 实测），接收端
+       永远拼不齐——"课件一直收不到"的根因；节奏发送配合 deck_req 缺片自愈保证最终到达。
+       后台页定时器节流时降至 8 片/秒仍可持续 */
+    const seqs = Array.from({ length: total }, (_, i) => i);
+    rec._deckSentTo = -1; // 初发进度标记：deck_req 只补已发过的片
+    await pacedChunks(buf, seqs, rec, 600, true);
+    rec._deckSentTo = total - 1;
+    if (state.deck && state.deck.bytes === d.bytes) sendTo(rec, { type: 'deck_goto', idx: d.idx });
+  } finally { rec._deckSending = false; }
+}
+/* 分批节奏发送课件分片；seqs 为待发序号列表（初发=全部，补发=缺失子集）。
+   全局队列串行：多成员同时请求/初发+补发并发时，总速率会超云端限速（约60KB/s）
+   一倍以上，触发缓冲溢出恶性丢片——串行排队共享带宽，慢而必达 */
+let _deckQueue = Promise.resolve();
+function pacedChunks(buf, seqs, rec, gap, track) {
+  const run = async () => {
+    for (let i = 0; i < seqs.length; ) {
+      let n = 0;
+      while (i < seqs.length && n < 8) {
+        const s = seqs[i];
+        lkSendChunk('deck', s, buf.subarray(s * DECK_CHUNK, Math.min(buf.length, (s + 1) * DECK_CHUNK)), rec);
+        if (track && s > (rec._deckSentTo || -1)) rec._deckSentTo = s;
+        i++; n++;
+      }
+      if (i < seqs.length) await new Promise((r) => setTimeout(r, gap || 600));
+      if (!state.joined || !state.room) return; // 离开课堂即中止
+    }
+  };
+  const p = _deckQueue.then(run, run);
+  _deckQueue = p.catch(() => {});
+  return p;
 }
 function broadcastDeckTo(skipRid) {
   Object.entries(state.peers).forEach(([rid, rec]) => { if (rid !== skipRid) sendDeckTo(rec); });
@@ -1312,7 +1358,16 @@ function handleDeckMeta(d, rid) {
   const ack = () => { if (rec) sendTo(rec, { type: 'deck_ack' }); };
   if (state.deck && (state.deck.isPresenter ||
       (state.deck.name === d.name && state.deck.bytes && state.deck.bytes.byteLength === d.size))) { ack(); return; }
-  state.incoming = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total), lastPct: -1 };
+  state.incoming = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total), lastPct: -1, from: rid };
+  /* 缺片自愈：接收期间每 3 秒上报缺失分片（部分缺失才请求；全缺说明初发节奏发送尚在
+     途中或分片未开始，静默等待），发送端按缺失清单节奏补发，保证最终拼齐 */
+  state.incoming._reqTimer = setInterval(() => {
+    const inc = state.incoming;
+    if (!inc || !state.joined) { if (inc) clearInterval(inc._reqTimer); return; }
+    const missing = [];
+    for (let i = 0; i < inc.total; i++) if (!inc.parts[i]) missing.push(i);
+    if (missing.length && missing.length < inc.total) sendTo(rec, { type: 'deck_req', missing: missing.slice(0, 500) });
+  }, 3000);
   ack();
 }
 function handleDeckChunk(d) {
@@ -1321,13 +1376,21 @@ function handleDeckChunk(d) {
   const u8 = d.data instanceof Uint8Array ? d.data : new Uint8Array(d.data);
   if (!inc.parts[d.seq]) { inc.parts[d.seq] = u8; inc.got += u8.length; }
   const pct = Math.floor((inc.got / inc.size) * 100);
-  if (pct >= inc.lastPct + 25) { inc.lastPct = pct; toast('课件接收中 ' + pct + '%…', 1500); }
+  if (pct >= inc.lastPct + 10) { inc.lastPct = pct; toast('课件接收中 ' + pct + '%…', 1500); }
   if (inc.got >= inc.size) {
+    /* 防御校准：destinationIdentities 过滤部分场景不生效（v36 实测），异常重复片会虚增
+       got；按实际分片重算，缺片交由 deck_req 自愈，避免 got>=size 但 parts 不全时卡死 */
+    let real = 0;
+    for (let i = 0; i < inc.total; i++) if (inc.parts[i]) real += inc.parts[i].length;
+    if (real < inc.size) { inc.got = real; return; }
+    clearInterval(inc._reqTimer);
     const bytes = new Uint8Array(inc.size);
     let off = 0;
     for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), off += inc.parts[i].length; }
     state.deck = { name: inc.name, mime: inc.mime, bytes: bytes.buffer, pages: 0, idx: 1, isPresenter: false };
     state.incoming = null;
+    const sender = inc.from && state.peers[inc.from];
+    if (sender) sendTo(sender, { type: 'deck_done' });
     renderDeck().then(() => { toast('课件已就绪：' + state.deck.name); gotoDeck(state.deck.idx, false); refreshDeckDrawer(); });
   }
 }
@@ -1428,6 +1491,7 @@ function updateDeckPageNum() {
 function closeDeck(sync) {
   if (sync) broadcast({ type: 'deck_close' });
   state.deck = null;
+  if (state.incoming && state.incoming._reqTimer) clearInterval(state.incoming._reqTimer);
   state.incoming = null;
   $('deckOverlay').classList.remove('show');
   $('deckStage').innerHTML = '';
@@ -1894,6 +1958,7 @@ function leaveRoom() {
   state.sharing = false;
   state.shareMode = null;
   state.deck = null;
+  if (state.incoming && state.incoming._reqTimer) clearInterval(state.incoming._reqTimer);
   state.incoming = null;
   state.audioShare = null;
   unpublishMusicTrack();
