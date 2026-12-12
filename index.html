@@ -8,11 +8,11 @@
 <link rel="icon" type="image/svg+xml" href="icon.svg" />
 <script async src="https://cdn.jsdelivr.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics.global.js"></script>
 <title>五人小课堂 · 生活知识讨论</title>
-<script src="vendor/peerjs.min.js"></script>
+<script src="vendor/livekit-client.umd.min.js"></script>
 <script>
   // 连接库自托管优先（同源必定可加载）；失败时按序回退公共 CDN
-  if (typeof Peer === 'undefined') {
-    document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>');
+  if (typeof LivekitClient === 'undefined') {
+    document.write('<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.13.0/dist/livekit-client.umd.min.js"><\/script>');
   }
 </script>
 <style>
@@ -287,7 +287,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v35 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v36 · 2026-12-12</span>
     </div>
   </div>
 
@@ -403,8 +403,9 @@
 
 <script>
 /* =========================================================
- * 五人小课堂 —— WebRTC 网状连接（最多 5 人）
- * 信令：PeerJS 免费公共服务器；媒体流：P2P 直连（外网可用）
+ * 五人小课堂 —— LiveKit 云端汇聚连接（最多 5 人）
+ * 媒体流与数据消息均经 LiveKit 云端转发：无需 P2P 打洞，
+ * 跨运营商/蜂窝网络均可互通（免费额度：5000 参与者分钟/月 + 50GB 流量/月）
  * ========================================================= */
 'use strict';
 
@@ -451,8 +452,10 @@ const $ = (id) => document.getElementById(id);
 const state = {
   name: '',
   code: '',
-  slot: -1,
-  peer: null,
+  room: null,       // LiveKit Room 实例
+  pubAudio: null,   // 已发布的麦克风轨道
+  pubVideo: null,   // 已发布的摄像头轨道
+  pubScreen: null,  // 已发布的屏幕共享轨道（recall 模式）
   myStream: null,
   micOn: true,
   camOn: true,
@@ -462,9 +465,8 @@ const state = {
   shareMode: null,
   deck: null,       // { name, mime, bytes, pages, idx, isPresenter, pdfDoc, pptxWrap }
   incoming: null,   // 课件接收缓冲
-  audioShare: null, // 音乐同步：主讲端 { name, mime, bytes, mine:true }；成员端 { name, mime, mine:false }
-  audioInc: null,   // 音乐接收缓冲
-  peers: {},        // remoteId -> { name, slot, conn, call, stream, micOn, camOn }
+  audioShare: null, // 音乐：主讲端 { name, mime, mine:true }（音轨直播，无文件传输）
+  peers: {},        // remoteIdentity -> { name, rid, stream, audioPub, camPub, screenPub, musicPub, micOn, camOn }
   topic: '',
   joined: false,
 };
@@ -483,27 +485,93 @@ function genCode() {
   for (let i = 0; i < 6; i++) c += chars[Math.floor(Math.random() * chars.length)];
   return c;
 }
-function peerIdFor(code, slot) { return ('shkt-' + code + '-' + slot).toLowerCase(); }
-function slotFromPeerId(id) {
-  const m = id.toLowerCase().match(/^shkt-[a-z0-9]{6}-(\d)$/);
-  return m ? +m[1] : -1;
+/* ---------------- LiveKit 云端连接凭据与接入令牌 ----------------
+ * 凭据嵌入页面（静态网页无法保密）：免费档为硬上限，额度耗尽不产生扣费；
+ * 课堂房间名含随机 6 位口令，陌生人无法猜中正在使用的房间 */
+const LK_URL = 'wss://guanweiwu-c23wihyw.livekit.cloud';
+const LK_API_KEY = 'APICLgsNHGJVoQ7';
+const LK_API_SECRET = 'BWiT2JRv6UiWTFb2V3QDAeNnk5J3UbxejJSGvQuzaW7';
+
+/* 纯 JS SHA-256 + HMAC：用于本地生成 LiveKit 接入令牌（JWT），
+   无外部依赖，http/受限环境均可运行 */
+function sha256Bytes(data) {
+  const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+             0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+             0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+             0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+             0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+             0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+             0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+             0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  const rr = (x, n) => (x >>> n) | (x << (32 - n));
+  let H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const len = data.length;
+  const padded = new Uint8Array(((len + 8) >> 6 << 6) + 64);
+  padded.set(data);
+  padded[len] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, Math.floor(len / 0x20000000));
+  dv.setUint32(padded.length - 4, (len << 3) >>> 0);
+  const w = new Int32Array(64);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rr(w[i-15],7) ^ rr(w[i-15],18) ^ (w[i-15] >>> 3);
+      const s1 = rr(w[i-2],17) ^ rr(w[i-2],19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) | 0;
+    }
+    let a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+    for (let i = 0; i < 64; i++) {
+      const S1 = rr(e,6) ^ rr(e,11) ^ rr(e,25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      const S0 = rr(a,2) ^ rr(a,13) ^ rr(a,22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0;
+    }
+    H = [(H[0]+a)|0,(H[1]+b)|0,(H[2]+c)|0,(H[3]+d)|0,(H[4]+e)|0,(H[5]+f)|0,(H[6]+g)|0,(H[7]+h)|0];
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  H.forEach((x, i) => odv.setUint32(i * 4, x >>> 0));
+  return out;
 }
-function iceConfig() {
-  return {
-    iceServers: [
-      { urls: 'stun:stun.qq.com:3478' },
-      { urls: 'stun:stun.miwifi.com:3478' },
-      { urls: 'stun:global.stun.twilio.com:3478' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-      { urls: 'turn:openrelay.metered.ca:80?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-      { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-      { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-      { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
-    ],
-    sdpSemantics: 'unified-plan',
+function hmacSha256(keyBytes, msgBytes) {
+  if (keyBytes.length > 64) keyBytes = sha256Bytes(keyBytes);
+  const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+  ipad.fill(0x36); opad.fill(0x5c);
+  keyBytes.forEach((b, i) => { ipad[i] ^= b; opad[i] ^= b; });
+  const inner = new Uint8Array(64 + msgBytes.length);
+  inner.set(ipad); inner.set(msgBytes, 64);
+  const ih = sha256Bytes(inner);
+  const outer = new Uint8Array(96);
+  outer.set(opad); outer.set(ih, 64);
+  return sha256Bytes(outer);
+}
+function b64url(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+/* 生成 LiveKit 接入令牌：有效期 6 小时，授予指定房间的加入与创建权限 */
+function makeLKToken(identity, name, roomName) {
+  const enc = new TextEncoder();
+  const now = Math.floor(Date.now() / 1000);
+  const header = { alg: 'HS256', typ: 'JWT' };
+  const payload = {
+    iss: LK_API_KEY,
+    sub: identity,
+    name: String(name || '').slice(0, 12),
+    nbf: now - 10,
+    exp: now + 6 * 3600,
+    jti: identity,
+    video: { room: roomName, roomJoin: true, roomCreate: true },
   };
+  const h = b64url(enc.encode(JSON.stringify(header)));
+  const p = b64url(enc.encode(JSON.stringify(payload)));
+  const sig = hmacSha256(enc.encode(LK_API_SECRET), enc.encode(h + '.' + p));
+  return h + '.' + p + '.' + b64url(sig);
 }
 
 /* ---------------- 首页逻辑 ---------------- */
@@ -576,7 +644,7 @@ function getName() {
   return n;
 }
 function enterRoom(code) {
-  if (typeof Peer === 'undefined') {
+  if (typeof LivekitClient === 'undefined') {
     toast('连接组件加载失败：浏览器内核过旧或网络受限，请改用系统自带最新浏览器或 Chrome', 5000);
     return;
   }
@@ -616,38 +684,168 @@ async function start() {
   }
   }
   renderMyTile();
-  await claimSlot();
-  if (state.slot < 0) return;
-  setupPeerHandlers();
-  ensureMesh();
-  state.ensureTimer = setInterval(ensureMesh, 5000);
-  state.voiceTimer = setInterval(voiceWatchTick, 5000);
+  const ok = await joinLK();
+  if (!ok) return;
   state.joined = true;
   addChat('系统', state.name + ' 加入了课堂', true);
-  testTurn(); // 后台探测 TURN 中继可达性（诊断用，不阻塞进房）
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
-/* TURN 中继可达性探测：5 秒内收集到 relay 候选即中继可用；
-   真机诊断显示 relay=0 时可判定"中继不可达"（网络封禁 UDP+TCP），与"打洞失败"区分 */
-function testTurn() {
+/* ---------------- LiveKit 云端连接 ----------------
+ * 媒体轨道经云端 SFU 转发（无需打洞）；聊天/课件/音乐走 publishData 数据消息。
+ * 网络瞬断由 SDK 自动重连（reconnecting→connected）；彻底断线由 disconnected
+ * 事件触发 rebuildSignal 整体重进。 */
+async function joinLK() {
   try {
-    const pc = new RTCPeerConnection(iceConfig());
-    pc.createDataChannel('t');
-    let relay = 0;
-    pc.onicecandidate = (e) => { if (e.candidate && e.candidate.type === 'relay') relay++; };
-    pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => {});
-    setTimeout(() => {
-      state._turnTest = { relay, done: true, ts: Date.now() };
-      try { pc.close(); } catch (_) {}
-    }, 5000);
-  } catch (_) { state._turnTest = { relay: 0, done: true, ts: Date.now() }; }
+    const identity = 'u' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
+    const roomName = 'wk' + state.code;
+    const token = makeLKToken(identity, state.name, roomName);
+    const room = new LivekitClient.Room({ adaptiveStream: false, dynacast: false });
+    state.room = room;
+    wireRoom(room);
+    await room.connect(LK_URL, token);
+    if (room.remoteParticipants.length >= MAX_PEERS) { // 对端已满 5 人（总人数 = 对端 + 自己）
+      toast('课堂已满（最多 5 人），请稍后再试或新建课堂', 4000);
+      try { room.disconnect(); } catch (_) {}
+      state.room = null;
+      leaveRoom();
+      return false;
+    }
+    await publishMyTracks();
+    room.remoteParticipants.forEach((p) => ensurePeerRecord(p.identity, p));
+    /* 关键：新建连接的服务端→本端下行数据通道就绪时间不一（实测可达 10 秒以上），
+       连接瞬间发送的 hello 与之后短窗口内的响应都可能被丢弃。
+       本端进房后 30 秒内每 2 秒广播同步请求，直到收到全部成员的 hello 为止；
+       在场成员响应全量状态并按 ack 机制补发课件 */
+    let syncCount = 0;
+    lkSend({ type: 'sync_req' }, null);
+    state._syncTimer = setInterval(() => {
+      if (!state.joined || !state.room) { clearInterval(state._syncTimer); return; }
+      const allHelloed = room.remoteParticipants.length > 0 && room.remoteParticipants.every((p) => state.peers[p.identity] && state.peers[p.identity]._helloed);
+      lkSend({ type: 'sync_req' }, null);
+      if (allHelloed || ++syncCount >= 15) clearInterval(state._syncTimer);
+    }, 2000);
+    updateCount();
+    return true;
+  } catch (e) {
+    toast('连接云端失败：' + String((e && e.message) || '网络受限').slice(0, 80) + '，请检查网络后重试', 5000);
+    leaveRoom();
+    return false;
+  }
+}
+/* 发布本端媒体轨道（麦克风/摄像头）；文字模式无轨道则跳过 */
+async function publishMyTracks() {
+  const room = state.room;
+  if (!room) return;
+  try {
+    const audioTrack = state.myStream && state.myStream.getAudioTracks()[0];
+    if (audioTrack) state.pubAudio = await room.localParticipant.publishTrack(audioTrack, { source: LivekitClient.Track.Source.Microphone });
+    const videoTrack = state.myStream && state.myStream.getVideoTracks()[0];
+    if (videoTrack && state.camOn) state.pubVideo = await room.localParticipant.publishTrack(videoTrack, { source: LivekitClient.Track.Source.Camera });
+  } catch (e) { toast('媒体发布异常：' + String((e && e.message) || e).slice(0, 60), 3000); }
+}
+async function lkPublishVideo(track) {
+  try {
+    state.pubVideo = await state.room.localParticipant.publishTrack(track, { source: LivekitClient.Track.Source.Camera });
+  } catch (_) {}
+}
+function wireRoom(room) {
+  room.on('participantConnected', (p) => {
+    const rec = ensurePeerRecord(p.identity, p);
+    /* 不在此处立即发送：对方数据通道尚未就绪会丢包；
+       新成员的周期 sync_req 会触发本端响应全量状态与课件 */
+    updateCount();
+  });
+  room.on('participantDisconnected', (p) => removePeer(p.identity));
+  room.on('trackSubscribed', (track, pub, p) => onLKTrack(p.identity, pub, track, true, p));
+  room.on('trackUnsubscribed', (track, pub, p) => onLKTrack(p.identity, pub, track, false, p));
+  room.on('dataReceived', (payload, participant, kind, topic) => {
+    if (!participant) return;
+    const rid = participant.identity;
+    if (!state.peers[rid]) ensurePeerRecord(rid, participant);
+    if (topic === 'deck' || topic === 'audio') {
+      // 二进制分片帧：前 4 字节为序号（小端），其余为分片数据
+      try {
+        const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const seq = dv.getUint32(0, true);
+        handleData(rid, { type: topic + '_chunk', seq, data: payload.subarray(4) });
+      } catch (_) {}
+    } else {
+      try { handleData(rid, JSON.parse(new TextDecoder().decode(payload))); } catch (_) {}
+    }
+  });
+  room.on('connectionStateChanged', (st) => {
+    if (st === 'reconnecting') { state._lkReconnecting = true; toast('网络波动，正在自动重连…', 3000); }
+    else if (st === 'connected' && state._lkReconnecting) { state._lkReconnecting = false; toast('连接已恢复', 2000); }
+  });
+  room.on('disconnected', () => {
+    if (!state.joined || state._leaving) return;
+    // SDK 自动重连失败后才会走到这里：整体重建
+    toast('与课堂失去连接，正在重建…', 3000);
+    setTimeout(() => { if (state.joined && !state._leaving) rebuildSignal(); }, 2500);
+  });
+}
+/* 远端轨道到达/移除：组合出成员媒体流（屏幕共享优先于摄像头）。
+   注意：SDK 对"连接时已在房间的既有成员"不触发 participantConnected，
+   轨道事件可能先于任何登记到达 → 必须在此按 participant 建档，否则丢轨道 */
+function onLKTrack(rid, pub, track, subscribed, participant) {
+  const rec = ensurePeerRecord(rid, participant);
+  const isScreen = (pub && pub.source === LivekitClient.Track.Source.ScreenShare) ||
+    (track && track.source === LivekitClient.Track.Source.ScreenShare);
+  if (pub && pub.trackName === 'wk-music') {
+    if (subscribed) setRemoteMusic(rec, pub);
+    else teardownRemoteMusic(rec);
+    return;
+  }
+  if (track.kind === 'audio') rec.audioPub = subscribed ? pub : null;
+  else if (isScreen) { rec.screenPub = subscribed ? pub : null; rec.sharing = subscribed; }
+  else rec.camPub = subscribed ? pub : null;
+  rebuildRemoteStream(rec);
+}
+function rebuildRemoteStream(rec) {
+  const tracks = [];
+  if (rec.audioPub && rec.audioPub.track) tracks.push(rec.audioPub.track.mediaStreamTrack);
+  if (rec.screenPub && rec.screenPub.track) tracks.push(rec.screenPub.track.mediaStreamTrack);
+  if (rec.camPub && rec.camPub.track) tracks.push(rec.camPub.track.mediaStreamTrack);
+  rec.stream = tracks.length ? new MediaStream(tracks) : null;
+  renderRemoteTile(rec.rid);
+}
+function ensurePeerRecord(rid, participant) {
+  let rec = state.peers[rid];
+  if (!rec) {
+    rec = { name: '成员', rid, micOn: true, camOn: true };
+    state.peers[rid] = rec;
+    renderRemoteTile(rid);
+    updateCount();
+  }
+  if (participant && participant.name) rec.name = String(participant.name).slice(0, 12);
+  return rec;
+}
+/* 应用消息发送：JSON 文本；dest 为成员记录（null = 广播全员） */
+function lkSend(obj, dest) {
+  const room = state.room;
+  if (!room || room.state !== 'connected') return;
+  try {
+    const enc = new TextEncoder().encode(JSON.stringify(obj));
+    room.localParticipant.publishData(enc, { reliable: true, destinationIdentities: dest ? [dest.rid] : undefined });
+  } catch (_) {}
+}
+/* 二进制分片发送：4 字节序号头 + 数据（topic 区分课件/音乐） */
+function lkSendChunk(topic, seq, u8, dest) {
+  const room = state.room;
+  if (!room || room.state !== 'connected') return;
+  try {
+    const frame = new Uint8Array(4 + u8.length);
+    new DataView(frame.buffer).setUint32(0, seq, true);
+    frame.set(u8, 4);
+    room.localParticipant.publishData(frame, { reliable: true, topic, destinationIdentities: dest ? [dest.rid] : undefined });
+  } catch (_) {}
 }
 
 /* ---------------- 文字模式麦克风重试（微信采流常需用户手势且权限不持久） ----------------
    微信 XWeb/X5 对 getUserMedia 的典型行为：首次调用被静默拒绝、权限不持久化、
    部分版本需真实手势后才允许。策略：轻点屏幕自动重试（限 5 次、4 秒冷却），
-   成功后补挂媒体流并重拨通话；诊断面板记录失败类型供真机排查。 */
+   成功后补发媒体轨道并广播状态；诊断面板记录失败类型供真机排查。 */
 state._micRetries = 0;
 state._micErr = null;
 async function retryMic() {
@@ -667,10 +865,12 @@ async function retryMic() {
     setCtl($('micBtn'), true, '🎙️', '静音', '已静音');
     broadcast({ type: 'state', micOn: true, camOn: state.camOn });
     renderMyTile();
-    toast('麦克风已开启，正在接通语音通话…', 3000);
-    // 重建媒体通话：此前以文字模式进入，对端无本端流
-    Object.entries(state.peers).forEach(([rid, rec]) => { if (rec.call) { try { rec.call.close(); } catch (_) {} rec.call = null; rec.stream = null; } });
-    ensureMesh();
+    // 补发麦克风轨道到云端（此前以文字模式进入，云端无本端音频）
+    const track = stream.getAudioTracks()[0];
+    if (track && state.room) {
+      try { state.pubAudio = await state.room.localParticipant.publishTrack(track, { source: LivekitClient.Track.Source.Microphone }); } catch (_) {}
+    }
+    toast('麦克风已开启，语音已接通', 3000);
   } catch (e) {
     state._micErr = { name: (e && e.name) || '?', msg: String((e && e.message) || '').slice(0, 100) };
   }
@@ -678,234 +878,20 @@ async function retryMic() {
 document.addEventListener('pointerdown', retryMic, { passive: true });
 $('micWarn').addEventListener('click', () => { state._micLastTry = 0; retryMic(); });
 
-/* 依次尝试占用 0~4 号席位；全部占用则课堂已满 */
-function claimSlot() {
-  return new Promise((resolve) => {
-    let i = 0;
-    const tryNext = () => {
-      if (i >= MAX_PEERS) {
-        toast('课堂已满（最多 5 人），请稍后再试或新建课堂');
-        leaveRoom();
-        resolve();
-        return;
-      }
-      const id = peerIdFor(state.code, i);
-      const p = new Peer(id, { debug: 0, config: iceConfig() });
-      let settled = false;
-      const fail = () => {
-        if (settled) return;
-        settled = true;
-        try { p.destroy(); } catch (_) {}
-        i++;
-        tryNext();
-      };
-      p.on('open', () => {
-        if (settled) return;
-        settled = true;
-        state.peer = p;
-        state.slot = i;
-        updateCount();
-        resolve();
-      });
-      p.on('error', (err) => {
-        if (err && err.type === 'unavailable-id') fail();
-        else if (!settled) fail();
-        else if (err.type !== 'peer-unavailable') toast('连接异常：' + err.type);
-      });
-      setTimeout(() => { if (!settled) fail(); }, 8000);
-    };
-    tryNext();
-  });
-}
-
-function setupPeerHandlers() {
-  const p = state.peer;
-  p.on('call', (call) => {
-    const answerStream = (state.sharing && state.shareMode === 'recall' && state.screenTrack)
-      ? buildShareStream(state.screenTrack)
-      : state.myStream;
-    call.answer(answerStream);
-    attachCall(call);
-    if (state.sharing && state.shareMode === 'replace' && state.screenTrack) {
-      setTimeout(() => {
-        const pc = call.peerConnection;
-        const sender = pc && pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-        if (sender) sender.replaceTrack(state.screenTrack).catch(() => {});
-      }, 800);
-    }
-  });
-  p.on('connection', (conn) => attachConn(conn));
-  p.on('disconnected', () => {
-    toast('与信令服务器断开，正在重连…');
-    try { p.reconnect(); } catch (_) {}
-  });
-}
-
-/* 与所有其他席位保持连接；序号小于自己的一方主动发起 */
-function ensureMesh() {
-  if (!state.peer || !state.joined) return;
-  /* 信令断线自愈：断开超过 15 秒仍连不上则整体重建信令与连接 */
-  if (state.peer.disconnected) {
-    state._sigDownSince = state._sigDownSince || Date.now();
-    if (Date.now() - state._sigDownSince > 15000) { rebuildSignal(); return; }
-  } else state._sigDownSince = null;
-  /* 升级自愈：某成员通道持续 45 秒未打通（信令在但握手反复失败）时，
-     整体重建信令席位——单纯重拨在半开/坏会话上会无限失败 */
-  let anyDead = false;
-  for (let j = 0; j < MAX_PEERS; j++) {
-    if (j === state.slot) continue;
-    const rid = peerIdFor(state.code, j);
-    const rec = state.peers[rid];
-    if (rec && !(rec.conn && rec.conn.open)) {
-      rec._deadSince = rec._deadSince || Date.now();
-      if (Date.now() - rec._deadSince > 45000) anyDead = true;
-    } else if (rec) rec._deadSince = null;
-  }
-  if (anyDead && (!state._lastRebuild || Date.now() - state._lastRebuild > 60000)) {
-    state._lastRebuild = Date.now();
-    rebuildSignal();
-    return;
-  }
-  for (let j = 0; j < MAX_PEERS; j++) {
-    if (j === state.slot) continue;
-    const rid = peerIdFor(state.code, j);
-    const rec = state.peers[rid];
-    if (rec && rec.conn && rec.conn.open && rec.call && rec.call.open) continue;
-    if (j < state.slot) {
-      if (!rec || !rec.conn || !rec.conn.open) {
-        // 通道异常：补建通道；若通话本身仍然健康则保留通话，不做整体拆除
-        attachConn(state.peer.connect(rid, { reliable: true }));
-        if (!rec || !rec.call || !rec.call.open) attachCall(state.peer.call(rid, state.myStream));
-      } else if (!rec.call || !rec.call.open) {
-        attachCall(state.peer.call(rid, state.myStream)); // 通道正常但通话缺失，重拨
-      }
-    } else if (!rec) {
-      // j > 自己：预登记占位由对方主动连入；此处仅探测，避免长时间无响应
-      probePeer(rid);
-    }
-  }
-  updateCount();
-}
-function probePeer(rid) {
-  if (state._probing && Date.now() - state._probing[rid] < 15000) return;
-  state._probing = state._probing || {};
-  state._probing[rid] = Date.now();
-  const probe = state.peer.connect(rid, { reliable: true });
-  // 探测通道打通后正式登记到本端：对方已在收到连接事件时登记，
-  // 双方对同一通道都有收发处理，hello/状态消息才能双向流通
-  probe.on('open', () => { if (!state.peers[rid]) attachConn(probe); });
-  const cleanup = () => { if (!state.peers[rid]) { try { probe.close(); } catch (_) {} } };
-  probe.on('error', cleanup);
-  setTimeout(cleanup, 6000);
-}
-
-/* 信令整体重建：公网信令服务偶发长时间失联，销毁后重新占席并重拨全体成员 */
-function rebuildSignal() {
+/* 连接整体重建：SDK 自动重连失败（disconnected）或用户手动触发时重进房间 */
+async function rebuildSignal() {
   if (state._rebuilding) return;
   state._rebuilding = true;
-  toast('信令连接异常，正在重建课堂连接…', 3000);
-  try { state.peer.destroy(); } catch (_) {}
-  state.peer = null;
+  toast('正在重建课堂连接…', 3000);
+  if (state.room) {
+    try { state.room.disconnect(); } catch (_) {}
+    state.room = null;
+  }
   Object.keys(state.peers).forEach((rid) => removePeer(rid, true));
-  Promise.resolve(claimSlot()).then(() => {
-    state._rebuilding = false;
-    if (!state.joined || !state.peer) return;
-    setupPeerHandlers();
-    ensureMesh();
-    toast('连接已重建', 2000);
-  });
-}
-
-function attachConn(conn) {
-  const rid = conn.peer;
-  let rec = state.peers[rid];
-  if (rec && rec.conn && rec.conn.open) { try { conn.close(); } catch (_) {} return; }
-  if (!rec) {
-    rec = { name: '成员' + ((slotFromPeerId(rid) || 0) + 1), slot: slotFromPeerId(rid), micOn: true, camOn: true };
-    state.peers[rid] = rec;
-  }
-  rec.conn = conn; // 旧通道未打开时允许覆盖，避免坏通道永久占位
-  const onConnOpen = () => {
-    rec._connOpened = true;
-    clearTimeout(openWatch);
-    conn.send({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic });
-    conn.send({ type: 'state', micOn: state.micOn, camOn: state.camOn });
-    if (state.topic) conn.send({ type: 'topic', text: state.topic });
-    if (state.deck && state.deck.bytes && !state.incoming && !rec._deckSent) { rec._deckSent = true; sendDeckTo(rec); } // 课件同步给新加入成员
-    if (state.audioShare && state.audioShare.mine && !rec._audioSent) { rec._audioSent = true; sendAudioTo(rec); } // 音乐同步给新加入成员
-    renderRemoteTile(rid);
-    updateCount();
-    /* 半开连接看门狗：通道"打开"但开场 hello 双向丢失（对端实际不通）→ 9 秒后清除重拨 */
-    rec._helloWatch = setTimeout(() => {
-      const r = state.peers[rid];
-      if (r && r.conn === conn && !r._helloed) { try { conn.close(); } catch (_) {} removePeer(rid); }
-    }, 9000);
-  };
-  // 看门狗：连接 10 秒未打开则清除记录，交给 ensureMesh 8 秒循环重试（避免坏连接永久占位）
-  const openWatch = setTimeout(() => {
-    const r = state.peers[rid];
-    if (r && r.conn === conn && !conn.open) { try { conn.close(); } catch (_) {} removePeer(rid); }
-  }, 10000);
-  conn.on('open', onConnOpen);
-  if (conn.open) onConnOpen(); // 探测通道登记时可能已打开，补发 hello
-  conn.on('data', (d) => handleData(rid, d));
-  conn.on('close', () => removePeer(rid));
-  conn.on('error', () => {});
-}
-function attachCall(call, attempt) {
-  const rid = call.peer;
-  const rec = state.peers[rid];
-  if (!rec) {
-    // 关键修复：对方仅拨来通话而数据通道尚未登记（探测路径竞态）时，
-    // 主动补建数据通道再重试挂流，否则本地永远拿不到对方媒体流（听不到对方）
-    if ((attempt || 0) >= 6) return;
-    setTimeout(() => {
-      if (!state.peers[rid]) attachConn(state.peer.connect(rid, { reliable: true }));
-      attachCall(call, (attempt || 0) + 1);
-    }, 600);
-    return;
-  }
-  if (rec.call && rec.call !== call) { try { rec.call.close(); } catch (_) {} }
-  rec.call = call;
-  // 看门狗：通话建立 12 秒仍未协商成功（call 未 open）才清理重拨；
-  // 通话已 open 但无流说明对方处于文字模式（无媒体），保留通话避免反复重拆媒体
-  const callWatch = setTimeout(() => {
-    const r = state.peers[rid];
-    if (r && r.call === call && !r.stream && call.open !== true) { try { call.close(); } catch (_) {} r.call = null; r.stream = null; }
-  }, 12000);
-  call.on('stream', (stream) => {
-    clearTimeout(callWatch);
-    rec.stream = stream;
-    renderRemoteTile(rid);
-  });
-  // 通话级监控：ICE 打洞失败/连接关闭时拆除通话，交给 ensureMesh 下一轮自动重拨
-  const pc = call.peerConnection;
-  if (pc) {
-    const onPcFail = () => {
-      const cs = pc.connectionState || '';
-      const is = pc.iceConnectionState || '';
-      if (cs === 'failed' || cs === 'closed' || is === 'failed') {
-        const r = state.peers[rid];
-        if (r && r.call === call) { r.call = null; r.stream = null; try { call.close(); } catch (_) {} }
-      }
-    };
-    pc.addEventListener('connectionstatechange', onPcFail);
-    pc.addEventListener('iceconnectionstatechange', onPcFail);
-  }
-  // 补挂：媒体流可能在 rec 登记前已到达，事件已错过则从 remoteStream 恢复
-  if (call.remoteStream && call.remoteStream.getTracks().length && !rec.stream) {
-    clearTimeout(callWatch);
-    rec.stream = call.remoteStream;
-    renderRemoteTile(rid);
-  }
-  call.on('close', () => {
-    if (state.peers[rid] && state.peers[rid].call === call) {
-      state.peers[rid].call = null;
-      state.peers[rid].stream = null;
-      renderRemoteTile(rid);
-    }
-  });
-  call.on('error', () => {});
+  state.pubAudio = null; state.pubVideo = null; state.pubScreen = null;
+  const ok = await joinLK();
+  state._rebuilding = false;
+  if (ok && state.joined) toast('连接已重建', 2000);
 }
 
 function handleData(rid, d) {
@@ -915,17 +901,25 @@ function handleData(rid, d) {
   switch (d.type) {
     case 'hello':
       rec.name = String(d.name || rec.name).slice(0, 12);
-      rec._helloed = true;
-      if (rec._helloWatch) { clearTimeout(rec._helloWatch); rec._helloWatch = null; }
       rec.micOn = d.micOn !== false;
       rec.camOn = d.camOn !== false;
       if (d.topic && !state.topic) setTopic(d.topic, false);
-      addChat('系统', rec.name + ' 加入了课堂', true);
+      if (!rec._helloed) { rec._helloed = true; addChat('系统', rec.name + ' 加入了课堂', true); }
       renderRemoteTile(rid);
       updateCount();
-      /* 对方通道打通后补发课件/音乐（onConnOpen 的发送可能因半开连接丢失） */
-      if (state.deck && state.deck.bytes && !state.incoming && !rec._deckSent) { rec._deckSent = true; sendDeckTo(rec); }
-      if (state.audioShare && state.audioShare.mine && !rec._audioSent) { rec._audioSent = true; sendAudioTo(rec); }
+      break;
+    case 'sync_req':
+      /* 新成员周期请求全量状态（此时双向数据通道均已就绪，响应必达） */
+      lkSend({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic }, rec);
+      lkSend({ type: 'state', micOn: state.micOn, camOn: state.camOn }, rec);
+      if (state.topic && !state.deck) lkSend({ type: 'topic', text: state.topic }, rec);
+      if (state.deck && state.deck.bytes && !state.incoming && (!rec._deckAcked) && (rec._deckResends || 0) < 10) {
+        rec._deckResends = (rec._deckResends || 0) + 1;
+        sendDeckTo(rec);
+      }
+      break;
+    case 'deck_ack':
+      rec._deckAcked = true; // 对端已收到课件元数据，停止重发
       break;
     case 'state':
       rec.micOn = d.micOn !== false;
@@ -935,16 +929,13 @@ function handleData(rid, d) {
     case 'chat':
       addChat(rec.name, String(d.text || '').slice(0, 200));
       break;
-    case 'voice':
-      playVoiceFrame(rid, d.pcm); // 数据通道语音中继帧
-      break;
     case 'share':
       rec.sharing = !!d.on;
       renderRemoteTile(rid);
       toast(rec.name + (d.on ? ' 开始共享屏幕 📺' : ' 结束了屏幕共享'));
       break;
     case 'deck_meta':
-      handleDeckMeta(d);
+      handleDeckMeta(d, rid);
       break;
     case 'deck_chunk':
       handleDeckChunk(d);
@@ -956,17 +947,6 @@ function handleData(rid, d) {
       closeDeck(false);
       toast(rec.name + ' 结束了课件播放');
       break;
-    case 'audio_meta':
-      if (d.size > AUDIO_MAX) return;
-      state.audioInc = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total) };
-      toast('正在接收 ' + rec.name + ' 的音乐：' + d.name + '…', 2500);
-      break;
-    case 'audio_chunk':
-      handleAudioChunk(d);
-      break;
-    case 'audio_ctrl':
-      handleAudioCtrl(d);
-      break;
     case 'topic':
       setTopic(String(d.text || '').slice(0, 60), false);
       break;
@@ -976,15 +956,12 @@ function handleData(rid, d) {
 function removePeer(rid, silent) {
   const rec = state.peers[rid];
   if (!rec) return;
-  if (rec.call) { try { rec.call.close(); } catch (_) {} }
-  if (rec.conn) { try { rec.conn.close(); } catch (_) {} }
-  if (rec._rx) { try { rec._rx.gain.disconnect(); } catch (_) {} }
+  teardownRemoteMusic(rec);
   const name = rec.name;
   delete state.peers[rid];
   const el = document.querySelector('[data-rid="' + rid + '"]');
   if (el) el.remove();
-  if (rec._connOpened && !silent) addChat('系统', name + ' 离开了课堂', true); // 从未打开过的通道不算成员离开，避免刷屏
-  stopVoiceSendIfNeeded();
+  if (!silent) addChat('系统', name + ' 离开了课堂', true);
   updateCount();
 }
 
@@ -1068,8 +1045,8 @@ $('camBtn').addEventListener('click', async () => {
       const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
       const track = cam.getVideoTracks()[0];
       state.myStream.addTrack(track);
-      // 重新发起呼叫以携带视频
-      rejoinCalls();
+      // 发布摄像头轨道到云端（全员即时可见）
+      lkPublishVideo(track);
     } catch (_) {
       state.camOn = false;
       toast('无法开启摄像头');
@@ -1080,191 +1057,14 @@ $('camBtn').addEventListener('click', async () => {
   broadcast({ type: 'state', micOn: state.micOn, camOn: state.camOn });
   renderMyTile();
 });
-function rejoinCalls() {
-  Object.entries(state.peers).forEach(([rid, rec]) => {
-    if (rec.slot != null && rec.slot < state.slot) {
-      if (rec.call) { try { rec.call.close(); } catch (_) {} }
-      const call = state.peer.call(rid, state.myStream);
-      attachCall(call);
-    }
-  });
-}
 $('speakerBtn').addEventListener('click', () => {
   state.speakerOn = !state.speakerOn;
   document.querySelectorAll('.tile.remote video').forEach((v) => {
     v.muted = !state.speakerOn;
     if (state.speakerOn && v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   });
-  Object.values(state.peers).forEach((r) => { if (r._rx) r._rx.gain.gain.value = state.speakerOn ? 1 : 0; });
   setCtl($('speakerBtn'), state.speakerOn, '🔊', '扬声器', '已静音播放');
 });
-
-/* ---------------- 数据通道语音中继（媒体打洞失败时自动降级） ----------------
- * 数据通道与媒体流是两条独立的 ICE 协商：真机上常见"数据通道正常而媒体打洞失败"
- * （蜂窝网络对称 NAT、无可用 TURN 中继）。巡检发现某成员媒体持续无音频包而数据
- * 通道正常时，自动经数据通道传输 16kHz 压缩语音，保证三方通话有声音。 */
-function ensureVoiceCtx() {
-  if (!state.voiceCtx) {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return null;
-    state.voiceCtx = new AC();
-  }
-  if (state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume(); } catch (_) {} }
-  return state.voiceCtx;
-}
-function startVoiceSend() {
-  if (state.voiceSend) return;
-  const ctx = ensureVoiceCtx();
-  if (!ctx || !state.myStream) return;
-  const track = state.myStream.getAudioTracks()[0];
-  if (!track) return;
-  try {
-    const src = ctx.createMediaStreamSource(new MediaStream([track]));
-    const node = ctx.createScriptProcessor(4096, 1, 1);
-    const mute = ctx.createGain();
-    mute.gain.value = 0; // ScriptProcessor 需连到 destination 才运行；零增益避免回授
-    /* 回声抑制（半双工压低）：中继语音绕过了浏览器 AEC，外放时对方声音会被
-       麦克风拾回传出去形成回声。检测本机正在播放的远端中继音频电平，
-       超过阈值时把本端发送压低到 12%（约 -18dB），静音时自动恢复正常。 */
-    state.voiceDuck = 1;
-    node.onaudioprocess = (e) => {
-      if (!state.micOn) return;
-      const f32 = e.inputBuffer.getChannelData(0);
-      const out = downsampleTo16k(f32, ctx.sampleRate);
-      if (!out.length) return;
-      // 远端播放电平检测：取所有中继接收端口的峰值 RMS
-      let remote = 0;
-      Object.values(state.peers).forEach((r) => {
-        if (r._rx && r._rx.an) {
-          try {
-            r._rx.an.getFloatTimeDomainData(r._rx.buf);
-            let sum = 0;
-            for (let i = 0; i < r._rx.buf.length; i++) sum += r._rx.buf[i] * r._rx.buf[i];
-            remote = Math.max(remote, Math.sqrt(sum / r._rx.buf.length));
-          } catch (_) {}
-        }
-      });
-      const target = remote > 0.02 ? 0.12 : 1;
-      state.voiceDuck += (target - state.voiceDuck) * 0.3; // 平滑压低/恢复，避免突兀
-      const i16 = new Int16Array(out.length);
-      for (let i = 0; i < out.length; i++) {
-        const v = Math.max(-1, Math.min(1, out[i] * state.voiceDuck));
-        i16[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
-      }
-      Object.entries(state.peers).forEach(([rid, rec]) => {
-        if (rec.fallback && rec.conn && rec.conn.open) { try { rec.conn.send({ type: 'voice', pcm: i16.buffer }); } catch (_) {} }
-      });
-    };
-    src.connect(node); node.connect(mute); mute.connect(ctx.destination);
-    state.voiceSend = { src, node, mute };
-  } catch (_) {}
-}
-function stopVoiceSendIfNeeded() {
-  const any = Object.keys(state.peers).some((rid) => state.peers[rid] && state.peers[rid].fallback);
-  if (any || !state.voiceSend) return;
-  try { state.voiceSend.node.disconnect(); state.voiceSend.src.disconnect(); state.voiceSend.mute.disconnect(); } catch (_) {}
-  state.voiceSend = null;
-}
-function startVoiceFallback(rec, rid) {
-  if (rec.fallback) return;
-  rec.fallback = true;
-  startVoiceSend();
-  const ctx = ensureVoiceCtx();
-  if (ctx) {
-    const gain = ctx.createGain();
-    gain.gain.value = state.speakerOn ? 1 : 0;
-    gain.connect(ctx.destination);
-    // 电平检测端口：供发送端回声抑制（半双工压低）读取本机正在播放的远端声音
-    const an = ctx.createAnalyser();
-    an.fftSize = 512;
-    gain.connect(an);
-    rec._rx = { ctx, gain, nextTime: 0, an, buf: new Float32Array(an.fftSize) };
-  }
-  if (!state._fallbackToasted) {
-    state._fallbackToasted = true;
-    toast('媒体直连不通，已切换为数据中继语音（已开启回声抑制，对方讲话时您的话筒自动压低；戴耳机效果最佳）' + (ctx && ctx.state === 'suspended' ? '。请轻点屏幕任意位置开启声音' : ''), 6000);
-  }
-  renderRemoteTile(rid);
-}
-function stopVoiceFallback(rid) {
-  const rec = state.peers[rid];
-  if (!rec || !rec.fallback) return;
-  rec.fallback = false;
-  if (rec._rx) { try { rec._rx.gain.disconnect(); } catch (_) {} rec._rx = null; }
-  stopVoiceSendIfNeeded();
-  renderRemoteTile(rid);
-}
-function playVoiceFrame(rid, pcm) {
-  const rec = state.peers[rid];
-  if (!rec || !rec._rx || !(pcm instanceof ArrayBuffer || pcm instanceof Uint8Array)) return;
-  const u8 = pcm instanceof Uint8Array ? pcm : new Uint8Array(pcm);
-  if (u8.byteLength < 2) return;
-  const { ctx, gain } = rec._rx;
-  if (ctx.state !== 'running') {
-    // 手机浏览器无用户手势时 AudioContext 为 suspended：帧到达但 currentTime 冻结，
-    // 若照常排程会堆积在冻结时间轴上，恢复后长时间无声。丢弃并等待点按激活。
-    rec._rx.pending = true;
-    return;
-  }
-  let i16;
-  try { i16 = new Int16Array(u8.buffer, u8.byteOffset, u8.byteLength >> 1); } catch (_) { return; }
-  const buf = ctx.createBuffer(1, i16.length, 16000);
-  const ch = buf.getChannelData(0);
-  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  const now = ctx.currentTime;
-  if (!rec._rx.nextTime || rec._rx.nextTime < now + 0.02 || rec._rx.nextTime > now + 0.8) rec._rx.nextTime = now + 0.15; // 抖动缓冲；断流/暂停后重同步
-  src.connect(gain);
-  src.start(rec._rx.nextTime);
-  rec._rx.nextTime += buf.duration;
-}
-function downsampleTo16k(f32, rate) {
-  const step = rate / 16000;
-  if (step <= 1.001) return f32;
-  const n = Math.floor(f32.length / step);
-  const out = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const a = Math.floor(i * step);
-    const b = Math.min(f32.length, Math.floor((i + 1) * step));
-    let s = 0;
-    for (let j = a; j < b; j++) s += f32[j];
-    out[i] = s / (b - a);
-  }
-  return out;
-}
-/* 媒体健康巡检：每 5 秒检查各成员音频收包增长；连续 3 轮无增长且数据通道正常 → 切换数据中继 */
-function voiceWatchTick() {
-  if (!state.joined) return;
-  // 中继语音的 AudioContext 若被手机浏览器挂起（无手势创建），持续尝试恢复：
-  // 页面有过任意点按后，多数浏览器允许 resume 成功
-  if (state.voiceCtx && state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume().catch(() => {}); } catch (_) {} }
-  Object.entries(state.peers).forEach(async ([rid, rec]) => {
-    if (!rec.conn || !rec.conn.open) return;
-    let healthy = false;
-    if (rec.stream && rec.stream.getAudioTracks().length && rec.call && rec.call.peerConnection) {
-      try {
-        let audioIn = null;
-        (await rec.call.peerConnection.getStats()).forEach((rep) => {
-          if (rep.type === 'inbound-rtp' && rep.kind === 'audio' && !rep.isRemote) audioIn = rep;
-        });
-        if (audioIn) {
-          const bytes = audioIn.bytesReceived || 0;
-          if (rec._lastAudioBytes == null || bytes > rec._lastAudioBytes) healthy = true;
-          rec._lastAudioBytes = bytes;
-        }
-      } catch (_) {}
-    }
-    if (healthy) {
-      if (rec.fallback) { stopVoiceFallback(rid); toast('与 ' + rec.name + ' 的语音已恢复直连'); }
-      rec._voiceMiss = 0;
-      return;
-    }
-    rec._voiceMiss = (rec._voiceMiss || 0) + 1;
-    if (rec._voiceMiss >= 3) startVoiceFallback(rec, rid);
-  });
-}
-
 
 /* ---------------- 屏幕共享 ---------------- */
 const canShareScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
@@ -1276,26 +1076,11 @@ $('screenBtn').addEventListener('click', () => {
   else startShare();
 });
 
-function buildShareStream(screenTrack) {
-  const tracks = state.myStream.getAudioTracks().concat([screenTrack]);
-  return new MediaStream(tracks);
-}
+/* 共享屏幕：有摄像头轨道时 replaceTrack 原位替换（无缝切换）；
+   无摄像头时把屏幕轨以 ScreenShare 源发布为独立轨道 */
 function replaceVideoTrackAll(track) {
-  Object.values(state.peers).forEach((rec) => {
-    const pc = rec.call && rec.call.peerConnection;
-    if (!pc) return;
-    const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-    if (sender) sender.replaceTrack(track).catch(() => {});
-  });
-}
-function sendStreamTo(rec, stream) {
-  const rid = rec.conn ? rec.conn.peer : null;
-  if (!rid) return;
-  if (rec.call) { try { rec.call.close(); } catch (_) {} rec.call = null; }
-  try { attachCall(state.peer.call(rid, stream)); } catch (_) {}
-}
-function recastAll(stream) {
-  Object.values(state.peers).forEach((rec) => sendStreamTo(rec, stream));
+  if (state.pubVideo) { try { state.pubVideo.replaceTrack(track).catch(() => {}); } catch (_) {} }
+  else lkPublishVideo(track);
 }
 async function startShare() {
   if (!canShareScreen) { toast('当前设备不支持屏幕共享，请在电脑浏览器中使用'); return; }
@@ -1315,13 +1100,15 @@ async function startShare() {
   if (state.shareMode === 'replace') {
     replaceVideoTrackAll(track);
   } else {
-    toast('未开启摄像头，正在以屏幕画面重新连接…');
-    recastAll(buildShareStream(track));
+    toast('未开启摄像头，正在发布屏幕画面…');
+    try {
+      state.pubScreen = await state.room.localParticipant.publishTrack(track, { source: LivekitClient.Track.Source.ScreenShare });
+    } catch (_) { state.pubScreen = null; }
   }
   const myTile = document.querySelector('[data-self]');
   if (myTile) {
     const v = myTile.querySelector('video');
-    v.srcObject = state.shareMode === 'replace' ? new MediaStream([track]) : buildShareStream(track);
+    v.srcObject = new MediaStream([track]);
     myTile.classList.add('sharing');
     myTile.querySelector('.placeholder').style.display = 'none';
   }
@@ -1335,13 +1122,15 @@ function stopShare() {
   if (state.screenTrack) {
     try { state.screenTrack.onended = null; } catch (_) {}
     try { state.screenTrack.stop(); } catch (_) {}
+    if (state.shareMode === 'recall' && state.room && state.pubScreen) {
+      try { state.room.localParticipant.unpublishTrack(state.screenTrack); } catch (_) {}
+      state.pubScreen = null;
+    }
     state.screenTrack = null;
   }
   const camTrack = state.myStream.getVideoTracks()[0];
-  if (state.shareMode === 'replace') {
-    if (camTrack) replaceVideoTrackAll(camTrack);
-  } else {
-    recastAll(state.myStream);
+  if (state.shareMode === 'replace' && camTrack) {
+    replaceVideoTrackAll(camTrack);
   }
   state.shareMode = null;
   const myTile = document.querySelector('[data-self]');
@@ -1382,10 +1171,11 @@ $('shareBtn').addEventListener('click', async () => {
   }
 });
 
-/* ---------------- 课件播放（PPT / PDF 全员同步） ---------------- */
-const DECK_CHUNK = 16 * 1024;   // 16KB 分片，避开 WebRTC 数据通道单条消息上限
+/* ---------------- 课件播放（PPT / PDF 全员同步） ----------------
+ * 课件文件经 LiveKit 数据通道分片传输（实测云端节流约 60KB/s），
+ * 4KB 分片 + 20ms 节奏发送为实测最优配置 */
+const DECK_CHUNK = 4 * 1024;
 const DECK_MAX = 30 * 1024 * 1024;
-const AUDIO_MAX = 20 * 1024 * 1024; // 音乐同步给成员的大小上限
 
 $('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
 // 兼容性方案：每次点击动态创建独立的文件输入框（不依赖页面隐藏控件），各浏览器通用
@@ -1477,18 +1267,18 @@ async function loadDeck(file) {
   }
 }
 
-/* 分发课件：bytes 16KB 分片，逐成员发送 */
+/* 分发课件：12KB 二进制分片（4 字节序号头 + 数据），可靠有序 */
 async function sendDeckTo(rec) {
   const d = state.deck;
   if (!d || !d.bytes) return;
   const buf = new Uint8Array(d.bytes);
   const total = Math.ceil(buf.length / DECK_CHUNK);
   sendTo(rec, { type: 'deck_meta', name: d.name, mime: d.mime, size: buf.length, total });
+  /* 批量节流：每 256 片（约 1MB）让出主线程一次。逐片 await 会被后台页
+     定时器节流（最低 1 秒/次）拖慢百倍；批量灌入由服务端按自身速率下发 */
   for (let seq = 0; seq < total; seq++) {
-    sendTo(rec, { type: 'deck_chunk', seq, data: buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK) });
-    if (rec.conn && rec.conn.dataChannel && rec.conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
+    lkSendChunk('deck', seq, buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK), rec);
+    if (seq % 256 === 255) await new Promise((r) => setTimeout(r, 1200));
   }
   sendTo(rec, { type: 'deck_goto', idx: d.idx });
 }
@@ -1496,13 +1286,20 @@ function broadcastDeckTo(skipRid) {
   Object.entries(state.peers).forEach(([rid, rec]) => { if (rid !== skipRid) sendDeckTo(rec); });
 }
 function sendTo(rec, data) {
-  if (rec.conn && rec.conn.open) { try { rec.conn.send(data); } catch (_) {} }
+  lkSend(data, rec);
 }
 
-/* 接收课件分片 */
-function handleDeckMeta(d) {
+/* 接收课件分片；元数据到达即回 ack（同一有序通道，后续分片必达），主讲端据此停止重发。
+   防护：主讲端不接收他人课件；已持有同名同尺寸课件时仅回 ack 不重复接收
+   （数据包定向过滤在部分场景不生效，补发会对全员可见） */
+function handleDeckMeta(d, rid) {
   if (d.size > DECK_MAX) return;
+  const rec = rid && state.peers[rid];
+  const ack = () => { if (rec) sendTo(rec, { type: 'deck_ack' }); };
+  if (state.deck && (state.deck.isPresenter ||
+      (state.deck.name === d.name && state.deck.bytes && state.deck.bytes.byteLength === d.size))) { ack(); return; }
   state.incoming = { name: d.name, mime: d.mime, size: d.size, total: d.total, got: 0, parts: new Array(d.total), lastPct: -1 };
+  ack();
 }
 function handleDeckChunk(d) {
   const inc = state.incoming;
@@ -1651,9 +1448,7 @@ function addChat(who, text, self) {
   if (!$('chatDrawer').classList.contains('open')) toast('💬 新消息：' + text.slice(0, 18));
 }
 function broadcast(data) {
-  Object.values(state.peers).forEach((r) => {
-    if (r.conn && r.conn.open) { try { r.conn.send(data); } catch (_) {} }
-  });
+  lkSend(data, null);
 }
 
 /* ---------------- 成员 ---------------- */
@@ -1664,9 +1459,10 @@ document.addEventListener('pointerdown', () => {
     v.muted = !state.speakerOn;
     if (v.paused && v.play) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   });
-  if (state.voiceCtx && state.voiceCtx.state === 'suspended') { try { state.voiceCtx.resume(); } catch (_) {} }
+  if (state.musicCtx && state.musicCtx.state === 'suspended') { try { state.musicCtx.resume(); } catch (_) {} }
+  if (window.__remoteMusic && window.__remoteMusic.paused) { const p = window.__remoteMusic.play(); if (p && p.catch) p.catch(() => {}); }
 }, true);
-/* 连接诊断：真机上排查"听不到讲话"——显示 ICE 打洞结果与音频轨道/播放器状态 */
+/* 连接诊断：真机上排查"听不到讲话"——云端连接状态、成员轨道与播放器状态 */
 async function collectDiag() {
   const lines = [];
   const wxVer = (navigator.userAgent.match(/MicroMessenger\/([\d.]+)/) || [])[1];
@@ -1674,54 +1470,28 @@ async function collectDiag() {
   lines.push('【浏览器】' + (IS_WECHAT
     ? '微信内置浏览器' + (wxVer ? ' ' + wxVer : '') + (isXWeb ? '/XWeb' : '') + (HAS_MEDIA ? '（有采流接口，权限不稳定）' : '（无采流接口！）') + ' | 备用：右上角···→在浏览器中打开'
     : (HAS_MEDIA ? '系统浏览器 ✓' : '不支持麦克风采集，请换浏览器')));
-  lines.push('【我的席位】' + (state.slot >= 0 ? '第 ' + (state.slot + 1) + ' 位，信令' + (state.peer && state.peer.open ? '正常 ✓' : '异常') : '未进房'));
-  lines.push('【中继探测】' + (state._turnTest
-    ? (state._turnTest.relay > 0 ? 'TURN 可达（中继候选 ' + state._turnTest.relay + ' 个）✓' : 'TURN 不可达（未收集到中继候选）——当前网络封禁了中继端口，多端互连大概率失败')
-    : '探测中…'));
+  lines.push('【云端连接】' + (state.room
+    ? (state.room.state === 'connected' ? '已连接 LiveKit 云 ✓' : '状态=' + state.room.state)
+      + (state._lkReconnecting ? '（重连中）' : '')
+    : '未建立'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   const ms = mt && mt.getSettings ? mt.getSettings() : null;
   lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）' + (state._micErr ? ' 失败类型=' + state._micErr.name + ' 重试=' + state._micRetries + '/5' : '')));
-  lines.push('【中继音频引擎】' + (state.voiceCtx ? (state.voiceCtx.state === 'running' ? '运行中 ✓' : '已挂起（请轻点屏幕任意位置后重新诊断）') : '未启动（尚未触发中继）') + (state.voiceSend ? ' | 回声抑制压低=' + Math.round((state.voiceDuck || 1) * 100) + '%' : ''));
+  lines.push('【我的发布】' + (state.pubAudio ? '音频轨 ✓' : '无音频轨') + ' · ' + (state.pubVideo ? '视频轨 ✓' : '无视频轨') + (state.pubScreen ? ' · 屏幕共享 ✓' : ''));
   lines.push('【音乐播放】' + (audioEl
     ? (audioEl.paused ? '已暂停' : audioEl.ended ? '已结束' : '播放中')
       + ' 进度=' + Math.floor(audioEl.currentTime || 0) + 's/' + (isFinite(audioEl.duration) && audioEl.duration ? Math.floor(audioEl.duration) + 's' : '未知')
-      + ' 缓冲=' + audioEl.readyState + '/4'
-      + (audioEl.networkState === 2 ? ' 加载中' : '')
       + (_audioStalls ? ' 断续次数=' + _audioStalls : ' 无断续')
-      + (state.audioShare ? (state.audioShare.mine ? ' | 本机音源（同步分发中）' : ' | 接收主讲同步') : '')
+      + (state.pubMusic ? ' | 本机音源（音轨直播中）' : '')
       + (_audioPendingPlay ? ' | ⚠待手势解锁（轻点屏幕任意位置）' : '')
-    : '无')
+    : (window.__remoteMusic ? '实时接收成员音乐中' + (window.__remoteMusic.paused ? '（已挂起，轻点屏幕恢复）' : '') : '无'))
   );
   for (const [rid, r] of Object.entries(state.peers)) {
-    const wait = r._deadSince ? '（已等待 ' + Math.round((Date.now() - r._deadSince) / 1000) + ' 秒）' : '';
-    let s = '【' + r.name + '】数据通道=' + (r.conn && r.conn.open ? '✓' : '✗' + wait) + ' 通话=' + (r.call && r.call.open ? '✓' : '✗') + (r.fallback ? ' | ⚠语音走数据中继（媒体直连不通）' + (r._rx ? (r._rx.ctx.state === 'running' ? '（接收运行中）' : '（接收挂起！轻点屏幕）') : '') : '');
-    const pc = r.call && r.call.peerConnection;
-    if (pc) {
-      let relayCand = 0;
-      try {
-        const st0 = await pc.getStats();
-        st0.forEach((rep) => { if (rep.type === 'local-candidate' && rep.candidateType === 'relay') relayCand++; });
-      } catch (_) {}
-      s += '\n  连接: PC=' + (pc.connectionState || '?') + ' ICE=' + (pc.iceConnectionState || '?') + ' 收集=' + (pc.iceGatheringState || '?') + ' TURN候选=' + relayCand;
-      try {
-        const stats = await pc.getStats();
-        let pair = null;
-        stats.forEach((rep) => { if (rep.type === 'candidate-pair' && rep.state === 'succeeded' && (rep.selected || rep.nominated)) pair = rep; });
-        if (pair) {
-          const lc = stats.get(pair.localCandidateId), rc = stats.get(pair.remoteCandidateId);
-          if (lc && rc) s += '\n  打洞: 本端=' + lc.candidateType + ' 对端=' + rc.candidateType + (lc.candidateType === 'relay' || rc.candidateType === 'relay' ? '（经中继）' : '（直连）');
-          else s += '\n  打洞: 候选对信息缺失';
-          if (pair.currentRoundTripTime != null) s += ' RTT=' + Math.round(pair.currentRoundTripTime * 1000) + 'ms';
-          let audioIn = null;
-          stats.forEach((rep) => { if (rep.type === 'inbound-rtp' && rep.kind === 'audio' && !rep.isRemote) audioIn = rep; });
-          if (audioIn) s += '\n  收包: 音频包=' + (audioIn.packetsReceived || 0) + ' 丢失=' + (audioIn.packetsLost || 0);
-        } else {
-          s += '\n  打洞: 尚无成功的候选对（可能被网络拦截，正在重试）';
-        }
-      } catch (_) { s += '\n  统计: 获取失败'; }
-    } else {
-      s += '\n  连接: 无通话对象（等待重拨）';
-    }
+    const p = state.room && state.room.remoteParticipants.find((x) => x.identity === rid);
+    const q = p ? { excellent: '优', good: '良', poor: '差', lost: '失联', unknown: '未知' }[p.connectionQuality] || p.connectionQuality : '未知';
+    let s = '【' + r.name + '】连接质量=' + q
+      + ' 音频轨=' + (r.audioPub && r.audioPub.track ? '✓' : '✗（对方可能为文字模式）')
+      + ' 视频轨=' + ((r.camPub && r.camPub.track) ? '✓' : (r.screenPub ? '共享中' : '✗'));
     const v = document.querySelector('[data-rid="' + rid + '"] video');
     if (v && v.srcObject) {
       const at = v.srcObject.getAudioTracks()[0];
@@ -1932,7 +1702,6 @@ function pickAudioFile() {
   inp.click();
 }
 async function startLocalAudio(file) {
-  if (file.size > AUDIO_MAX) { toast('音频过大（上限 20MB），无法同步给成员'); return; }
   if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
   _audioStalls = 0;
   /* 微信文件管理器常返回 file.type 为空 → 按扩展名补 MIME，确保 blob 可解码 */
@@ -1947,142 +1716,114 @@ async function startLocalAudio(file) {
   $('audioPlayer').style.display = 'flex';
   $('deckMusicBar').style.display = 'flex'; // 选音乐时展开音乐栏
   $('audioToggle').textContent = '⏸';
-  // 先登记为本端音源（mine=true）再开播，确保播放事件能同步给成员
-  try {
-    const bytes = await file.arrayBuffer();
-    state.audioShare = { name: file.name.slice(0, 60), mime, bytes, mine: true };
-  } catch (_) { toast('音乐同步准备失败，仅本机播放'); }
+  state.audioShare = { name: file.name.slice(0, 60), mime, mine: true };
   tryPlay(audioEl);
-  if (state.audioShare && state.audioShare.mine) {
-    broadcastAudioTo(null);
-    toast('音乐播放中：正在同步给全体成员', 2500);
+  // 音乐走 LiveKit 音轨实时直播（成员即时收听、天然同步），不再做文件分发
+  const pub = await publishMusicTrack();
+  toast(pub ? '音乐播放中：全员实时同步收听' : '音乐仅本机播放（当前浏览器无法发布音轨）', 2500);
+}
+/* 发布音乐音轨：Web Audio 从播放中的音乐元素采集 → 独立音轨（trackName=wk-music）。
+   createMediaElementSource 会接管元素的输出，须同时连回 destination 保持本机可听 */
+async function publishMusicTrack() {
+  const room = state.room;
+  if (!room || !audioEl) return null;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  try {
+    if (!state.musicCtx) state.musicCtx = new AC();
+    if (state.musicSrc) { try { state.musicSrc.disconnect(); } catch (_) {} }
+    if (state.musicCtx.state === 'suspended') { try { await state.musicCtx.resume(); } catch (_) {} }
+    state.musicSrc = state.musicCtx.createMediaElementSource(audioEl);
+    const dest = state.musicCtx.createMediaStreamDestination();
+    state.musicSrc.connect(dest);
+    state.musicSrc.connect(state.musicCtx.destination); // 本机继续可听
+    const track = dest.stream.getAudioTracks()[0];
+    if (!track) return null;
+    state.pubMusic = await room.localParticipant.publishTrack(track, { name: 'wk-music' });
+    return state.pubMusic;
+  } catch (e) { return null; }
+}
+/* 停止发布音乐音轨（播放结束/换歌/离开时调用） */
+function unpublishMusicTrack() {
+  if (state.pubMusic) {
+    try { state.room.localParticipant.unpublishTrack(state.pubMusic.track.mediaStreamTrack); } catch (_) {}
+    state.pubMusic = null;
+  }
+  if (state.musicSrc) { try { state.musicSrc.disconnect(); } catch (_) {} state.musicSrc = null; }
+}
+/* 成员端：接收主讲的音乐音轨 → 独立隐藏 Audio 实时播放 */
+function setRemoteMusic(rec, pub) {
+  const rid = rec.rid;
+  if (state._musicFromRid && state._musicFromRid !== rid) {
+    const other = state.peers[state._musicFromRid];
+    if (other) teardownRemoteMusic(other);
+  }
+  teardownRemoteMusic(rec);
+  if (pub && pub.track) {
+    rec.musicPub = pub;
+    state._musicFromRid = rid;
+    const a = new Audio();
+    a.srcObject = new MediaStream([pub.track.mediaStreamTrack]);
+    a.volume = ($('audioVol').value || 100) / 100;
+    a.setAttribute('playsinline', '');
+    a.style.display = 'none';
+    document.body.appendChild(a); // iOS：元素须在 DOM 中才能可靠播放
+    rec._musicEl = a;
+    window.__remoteMusic = a;
+    const p = a.play();
+    if (p && p.catch) p.catch(() => { _audioPendingPlay = true; }); // 被拦截时轻点屏幕恢复
+    micForMusic(true); // 听音乐期间临时静音本机麦克风，防音乐外放被拾音回传
+    $('audioName').textContent = rec.name + ' 的音乐（实时同步）';
+    $('audioPlayer').style.display = 'flex';
+    $('deckMusicBar').style.display = 'flex';
+    $('audioToggle').textContent = '⏸';
+    toast(rec.name + ' 正在播放音乐（实时同步）', 2500);
   }
 }
-/* 统一挂接播放事件：主讲端广播控制指令，成员端仅更新界面 */
+function teardownRemoteMusic(rec) {
+  rec.musicPub = null;
+  if (rec._musicEl) {
+    try { rec._musicEl.pause(); } catch (_) {}
+    if (rec._musicEl.parentNode) rec._musicEl.parentNode.removeChild(rec._musicEl);
+    rec._musicEl = null;
+  }
+  if (state._musicFromRid === rec.rid) {
+    state._musicFromRid = null;
+    window.__remoteMusic = null;
+    micForMusic(false);
+    $('audioPlayer').style.display = 'none';
+    $('deckMusicBar').style.display = 'none';
+  }
+}
+/* 统一挂接播放事件：主讲端控制本机播放，成员端经音轨实时跟随 */
 function attachAudioUi(el) {
   el.addEventListener('loadedmetadata', updateAudioUI);
   el.addEventListener('timeupdate', updateAudioUI);
   el.addEventListener('playing', () => { _audioPendingPlay = false; });
   el.addEventListener('waiting', audioStallHit);
   el.addEventListener('stalled', audioStallHit);
-  /* 主讲端周期进度广播（每 2 秒）：成员端漂移超阈值自动拉齐，保证多端同步 */
-  el.addEventListener('timeupdate', () => {
-    if (!(state.audioShare && state.audioShare.mine) || el.paused || el.ended) return;
-    const now = Date.now();
-    if (!el._lastTimeSync || now - el._lastTimeSync > 2000) {
-      el._lastTimeSync = now;
-      broadcast({ type: 'audio_ctrl', action: 'time', t: el.currentTime });
-    }
-  });
   el.addEventListener('play', () => {
     syncAudioButtons();
     micForMusic(true);
-    if (state.audioShare && state.audioShare.mine) broadcast({ type: 'audio_ctrl', action: 'play', t: el.currentTime });
   });
   el.addEventListener('pause', () => {
     syncAudioButtons();
     micForMusic(false);
-    if (state.audioShare && state.audioShare.mine && !el.ended) broadcast({ type: 'audio_ctrl', action: 'pause', t: el.currentTime });
-  });
-  el.addEventListener('seeked', () => {
-    if (state.audioShare && state.audioShare.mine) broadcast({ type: 'audio_ctrl', action: 'seek', t: el.currentTime });
   });
   el.addEventListener('ended', () => {
     syncAudioButtons();
     $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
     $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
-    const mine = state.audioShare && state.audioShare.mine;
     state.audioShare = null;
-    if (mine) broadcast({ type: 'audio_ctrl', action: 'stop', t: 0 });
+    unpublishMusicTrack();
   });
   el.addEventListener('error', () => {
     $('audioPlayer').style.display = 'none';
     $('deckMusicBar').style.display = 'none';
     state.audioShare = null;
+    unpublishMusicTrack();
     toast('该格式本浏览器无法播放。支持：MP3 / WAV / M4A / AAC / OGG / FLAC；WMA、APE 等请先用格式工厂等工具转为 MP3', 6000);
   });
-}
-/* 分发音乐：与课件同机制，逐成员 16KB 分片发送 */
-async function sendAudioTo(rec) {
-  const a = state.audioShare;
-  if (!a || !a.bytes) return;
-  const buf = new Uint8Array(a.bytes);
-  const total = Math.ceil(buf.length / DECK_CHUNK);
-  sendTo(rec, { type: 'audio_meta', name: a.name, mime: a.mime, size: buf.length, total });
-  for (let seq = 0; seq < total; seq++) {
-    sendTo(rec, { type: 'audio_chunk', seq, data: buf.subarray(seq * DECK_CHUNK, (seq + 1) * DECK_CHUNK) });
-    if (rec.conn && rec.conn.dataChannel && rec.conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
-      await new Promise((r) => setTimeout(r, 40));
-    } else if (seq % 32 === 31) {
-      await new Promise((r) => setTimeout(r, 0)); // 每 0.5MB 让出主线程，防止分发阻塞本机音乐播放
-    }
-  }
-  const playing = audioEl && !audioEl.paused && !audioEl.ended;
-  sendTo(rec, { type: 'audio_ctrl', action: playing ? 'play' : 'pause', t: audioEl ? audioEl.currentTime : 0 });
-}
-function broadcastAudioTo(skipRid) {
-  Object.entries(state.peers).forEach(([rid, rec]) => { if (rid !== skipRid) sendAudioTo(rec); });
-}
-/* 成员端：接收音乐分片 */
-function handleAudioChunk(d) {
-  const inc = state.audioInc;
-  if (!inc || typeof d.seq !== 'number' || !(d.data instanceof ArrayBuffer || d.data instanceof Uint8Array)) return;
-  const u8 = d.data instanceof Uint8Array ? d.data : new Uint8Array(d.data);
-  if (!inc.parts[d.seq]) { inc.parts[d.seq] = u8; inc.got += u8.length; }
-  if (inc.got >= inc.size) {
-    const bytes = new Uint8Array(inc.size);
-    let off = 0;
-    for (let i = 0; i < inc.total; i++) { if (!inc.parts[i]) return; bytes.set(inc.parts[i], off), (off += inc.parts[i].length); }
-    state.audioInc = null;
-    _audioStalls = 0;
-    const mime = inc.mime && inc.mime.indexOf('audio') === 0 ? inc.mime : (mimeFromFile(inc.name) || 'audio/mpeg');
-    const blob = new Blob([bytes], { type: mime });
-    if (audioEl) { try { audioEl.pause(); } catch (_) {} URL.revokeObjectURL(audioEl.src); }
-    audioEl = new Audio(URL.createObjectURL(blob));
-    audioEl.volume = ($('audioVol').value || 100) / 100;
-    window.__audioEl = audioEl;
-    mountAudio(audioEl);
-    attachAudioUi(audioEl);
-    state.audioShare = { name: inc.name, mime: inc.mime, mine: false };
-    $('audioName').textContent = inc.name;
-    $('audioPlayer').style.display = 'flex';
-    $('deckMusicBar').style.display = 'flex';
-    toast('音乐已就绪，跟随主讲同步播放；若听不清晰，请按音量+键调高手机「媒体音量」（当前调的可能是通话音量）', 4000);
-    if (state._pendingAudioCtrl) { const c = state._pendingAudioCtrl; state._pendingAudioCtrl = null; applyAudioCtrl(c); }
-  }
-}
-/* 成员端：跟随主讲端的播放/暂停/进度/停止 */
-function handleAudioCtrl(d) {
-  if (!d || typeof d !== 'object') return;
-  if (!audioEl || (state.audioShare && state.audioShare.mine)) { state._pendingAudioCtrl = d; return; } // 分片未收完先暂存
-  applyAudioCtrl(d);
-}
-function applyAudioCtrl(d) {
-  if (!audioEl) { state._pendingAudioCtrl = d; return; }
-  /* 元数据未就绪（duration 未知）时 seek 必失败：挂起指令等 loadedmetadata 后重新应用 */
-  if (typeof d.t === 'number' && isFinite(d.t) && (!audioEl.duration || !isFinite(audioEl.duration))) {
-    audioEl.addEventListener('loadedmetadata', () => applyAudioCtrl(d), { once: true });
-    return;
-  }
-  /* 周期校准（time）容差放宽到 2.5 秒防抖动；play/pause/seek 显式操作保持 1.5 秒 */
-  const tol = d.action === 'time' ? 2.5 : 1.5;
-  if (typeof d.t === 'number' && isFinite(d.t) && audioEl.duration && Math.abs(audioEl.currentTime - d.t) > tol) {
-    try { audioEl.currentTime = d.t; } catch (_) {}
-  }
-  if (d.action === 'play') tryPlay(audioEl, { blockMsg: '音乐自动播放被拦截，轻点屏幕任意位置即可开始' });
-  else if (d.action === 'pause') { try { audioEl.pause(); } catch (_) {} }
-  else if (d.action === 'time') {
-    /* 主讲仅在播放中广播进度 → 成员端应处于播放状态：
-       覆盖 play() 被 seek 中断（AbortError）与被拦截暂停两种失步场景 */
-    tryPlay(audioEl, { quiet: true });
-  }
-  else if (d.action === 'stop') {
-    try { audioEl.pause(); } catch (_) {}
-    micForMusic(false);
-    $('audioPlayer').style.display = 'none';
-    $('deckMusicBar').style.display = 'none';
-    state.audioShare = null;
-  }
 }
 $('audioToggle').addEventListener('click', () => {
   if (!audioEl) return;
@@ -2100,6 +1841,7 @@ $('audioSeek').addEventListener('input', () => {
 });
 $('audioVol').addEventListener('input', () => {
   if (audioEl) audioEl.volume = $('audioVol').value / 100;
+  Object.values(state.peers).forEach((r) => { if (r._musicEl) r._musicEl.volume = $('audioVol').value / 100; });
 });
 function fmtTime(s) {
   s = Math.floor(s || 0);
@@ -2114,13 +1856,11 @@ function updateAudioUI() {
 /* ---------------- 离开 ---------------- */
 function leaveRoom() {
   state.joined = false;
-  clearInterval(state.ensureTimer);
-  clearInterval(state.voiceTimer);
+  state._leaving = true;
+  clearInterval(state._syncTimer);
   $('micWarn').style.display = 'none';
-  if (state.voiceSend) { try { state.voiceSend.node.disconnect(); state.voiceSend.src.disconnect(); state.voiceSend.mute.disconnect(); } catch (_) {} state.voiceSend = null; }
-  if (state.voiceCtx) { try { state.voiceCtx.close(); } catch (_) {} state.voiceCtx = null; }
-  state._fallbackToasted = false;
-  state._sigDownSince = null;
+  if (state.room) { try { state.room.disconnect(); } catch (_) {} state.room = null; }
+  state.pubAudio = null; state.pubVideo = null; state.pubScreen = null;
   if (state.screenTrack) {
     try { state.screenTrack.onended = null; } catch (_) {}
     try { state.screenTrack.stop(); } catch (_) {}
@@ -2131,26 +1871,27 @@ function leaveRoom() {
   state.deck = null;
   state.incoming = null;
   state.audioShare = null;
-  state.audioInc = null;
-  state._pendingAudioCtrl = null;
+  unpublishMusicTrack();
+  if (state.musicCtx) { try { state.musicCtx.close(); } catch (_) {} state.musicCtx = null; }
+  state._musicFromRid = null;
+  window.__remoteMusic = null;
   if (audioEl) { try { audioEl.pause(); } catch (_) {} if (audioEl.parentNode) audioEl.parentNode.removeChild(audioEl); URL.revokeObjectURL(audioEl.src); audioEl = null; window.__audioEl = null; }
   $('audioPlayer').style.display = 'none';
   $('deckMusicBar').style.display = 'none';
   $('deckOverlay').classList.remove('show');
   $('deckStage').innerHTML = '';
-  Object.keys(state.peers).forEach(removePeer);
-  if (state.peer) { try { state.peer.destroy(); } catch (_) {} state.peer = null; }
+  Object.keys(state.peers).forEach((rid) => removePeer(rid, true));
   if (state.myStream) { state.myStream.getTracks().forEach((t) => t.stop()); state.myStream = null; }
   $('grid').innerHTML = '';
   $('chatBody').innerHTML = '';
   $('topicBar').classList.remove('show');
   state.topic = '';
   state.peers = {};
-  state.slot = -1;
   state.micOn = true; state.camOn = true; state.speakerOn = true;
   setCtl($('micBtn'), true, '🎙️', '静音', '已静音');
   setCtl($('camBtn'), true, '📷', '关闭摄像头', '开启摄像头');
   setCtl($('speakerBtn'), true, '🔊', '扬声器', '已静音播放');
+  setTimeout(() => { state._leaving = false; }, 500); // 防断开事件误触发重建
   switchScreen('home');
 }
 window.addEventListener('pagehide', () => { if (state.joined) leaveRoom(); });
