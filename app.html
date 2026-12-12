@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v39 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v40 · 2026-12-12</span>
     </div>
   </div>
 
@@ -719,7 +719,7 @@ async function joinLK() {
     state.room = room;
     wireRoom(room);
     await room.connect(LK_URL, token);
-    if (room.remoteParticipants.length >= MAX_PEERS) { // 对端已满 5 人（总人数 = 对端 + 自己）
+    if (lkRemoteList().length >= MAX_PEERS) { // 对端已满 5 人（总人数 = 对端 + 自己）
       toast('课堂已满（最多 5 人），请稍后再试或新建课堂', 4000);
       try { room.disconnect(); } catch (_) {}
       state.room = null;
@@ -727,7 +727,7 @@ async function joinLK() {
       return false;
     }
     await publishMyTracks();
-    room.remoteParticipants.forEach((p) => ensurePeerRecord(p.identity, p));
+    lkRemoteList().forEach((p) => ensurePeerRecord(p.identity, p));
     /* 关键：新建连接的服务端→本端下行数据通道就绪时间不一（实测可达 10 秒以上），
        连接瞬间发送的 hello 与之后短窗口内的响应都可能被丢弃。
        本端进房后 30 秒内每 2 秒广播同步请求，直到收到全部成员的 hello 为止；
@@ -736,7 +736,8 @@ async function joinLK() {
     lkSend({ type: 'sync_req' }, null);
     state._syncTimer = setInterval(() => {
       if (!state.joined || !state.room) { clearInterval(state._syncTimer); return; }
-      const allHelloed = room.remoteParticipants.length > 0 && room.remoteParticipants.every((p) => state.peers[p.identity] && state.peers[p.identity]._helloed);
+      const rem = lkRemoteList();
+      const allHelloed = rem.length > 0 && rem.every((p) => state.peers[p.identity] && state.peers[p.identity]._helloed);
       lkSend({ type: 'sync_req' }, null);
       if (allHelloed || ++syncCount >= 30) clearInterval(state._syncTimer); // 60 秒窗口：弱网下行就绪较慢时仍可触发课件补发
     }, 2000);
@@ -763,6 +764,13 @@ async function lkPublishVideo(track) {
   try {
     state.pubVideo = await state.room.localParticipant.publishTrack(track, { source: LivekitClient.Track.Source.Camera });
   } catch (_) {}
+}
+/* SDK room.remoteParticipants 实为 Map（无公开 getter），统一转数组使用 */
+function lkRemoteList() {
+  const rp = state.room && state.room.remoteParticipants;
+  if (!rp) return [];
+  if (Array.isArray(rp)) return rp;
+  return rp.values ? Array.from(rp.values()) : [];
 }
 function wireRoom(room) {
   room.on('participantConnected', (p) => {
@@ -1687,6 +1695,7 @@ function broadcast(data) {
 /* ---------------- 成员 ---------------- */
 /* 自动播放解锁：浏览器拦截带声音的自动播放时，用户任意点按即恢复远端声音 */
 document.addEventListener('pointerdown', () => {
+  if (state.joined) duckAudioCtx(); // 回声抑制分析器 AudioContext 手势激活
   document.querySelectorAll('.tile.remote video').forEach((v) => {
     if (!v.srcObject) return;
     v.muted = !state.speakerOn;
@@ -1719,8 +1728,11 @@ async function collectDiag() {
       + (_audioPendingPlay ? ' | ⚠待手势解锁（轻点屏幕任意位置）' : '')
     : (window.__remoteMusic ? '实时接收成员音乐中' + (window.__remoteMusic.paused ? '（已挂起，轻点屏幕恢复）' : '') : '无'))
   );
+  lines.push('【回声抑制】' + (state._duckOn
+    ? '生效中（检测到远端外放声，本端发送已自动压低；远端电平=' + (Math.round(state._duckLevel * 1000) / 10) + '%）'
+    : '待机（远端电平=' + (Math.round(state._duckLevel * 1000) / 10) + '%，超阈值自动压低）'));
   for (const [rid, r] of Object.entries(state.peers)) {
-    const p = state.room && state.room.remoteParticipants.find((x) => x.identity === rid);
+    const p = lkRemoteList().find((x) => x.identity === rid);
     const q = p ? { excellent: '优', good: '良', poor: '差', lost: '失联', unknown: '未知' }[p.connectionQuality] || p.connectionQuality : '未知';
     let s = '【' + r.name + '】连接质量=' + q
       + ' 音频轨=' + (r.audioPub && r.audioPub.track ? '✓' : '✗（对方可能为文字模式）')
@@ -1886,6 +1898,95 @@ function audioStallHit() {
 }
 /* 外放课件音频时本机麦克风会再次拾音并经语音通道回传，与清晰文件版叠加导致听不清；
    播放中统一临时静音麦克风，停止后自动恢复 */
+/* ---------------- 半双工回声抑制（v27 机制 LiveKit 适配版） ----------------
+   外放时远端声音被本机麦克风拾回传出即形成回声，浏览器 AEC 对手机外放
+   （尤其微信内核）效果不足。检测本机正在播放的远端语音/音乐电平，超阈值
+   持续时静音本端发送（track.enabled=false，不发状态广播、远端界面无感知），
+   安静片刻后自动恢复；全员戴耳机时远端声音不进麦克风，几乎不会触发。 */
+let _duckCtx = null;
+const DUCK_ON = 0.015, DUCK_OFF = 0.008; // 触发/恢复阈值（平滑RMS），带滞回防乒乓
+function duckAudioCtx() {
+  if (!_duckCtx) {
+    try { _duckCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (_) {}
+  }
+  if (_duckCtx && _duckCtx.state === 'suspended') { try { _duckCtx.resume(); } catch (_) {} }
+  return _duckCtx;
+}
+/* 为成员媒体流挂电平分析器（只读，不连 destination，不影响播放路径） */
+function ensureDuckAnalyser(rec) {
+  if (!rec || !rec.stream || rec._duckStream === rec.stream) return;
+  const ctx = duckAudioCtx();
+  if (!ctx) return;
+  try {
+    const src = ctx.createMediaStreamSource(rec.stream);
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    rec._duckAn = an;
+    rec._duckBuf = new Float32Array(an.fftSize);
+  } catch (_) { rec._duckAn = null; }
+  rec._duckStream = rec.stream;
+}
+state._duckHot = 0;
+state._duckQuiet = 0;
+state._duckOn = false;
+state._duckLevel = 0;
+state._duckSmooth = 0;
+function duckTick() {
+  if (!state.joined || !state.room) return;
+  const mt = state.myStream && state.myStream.getAudioTracks()[0];
+  if (!mt) return;
+  const ctx = duckAudioCtx();
+  if (!ctx || ctx.state !== 'running') return;
+  Object.values(state.peers).forEach(ensureDuckAnalyser);
+  /* 远端播放电平：成员语音轨 + 音乐直播轨取峰值（音乐外放回声已有
+     micForMusic 静音兜底，此处仅作补充检测源） */
+  let remote = 0;
+  const read = (an, buf) => {
+    try {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      remote = Math.max(remote, Math.sqrt(sum / buf.length));
+    } catch (_) {}
+  };
+  Object.values(state.peers).forEach((r) => { if (r._duckAn) read(r._duckAn, r._duckBuf); });
+  if (window.__remoteMusic && window.__remoteMusic.srcObject) {
+    if (!state._duckMusicAn || state._duckMusicAn.stream !== window.__remoteMusic.srcObject) {
+      try {
+        const src = ctx.createMediaStreamSource(window.__remoteMusic.srcObject);
+        const an = ctx.createAnalyser();
+        an.fftSize = 512;
+        src.connect(an);
+        state._duckMusicAn = { an, buf: new Float32Array(an.fftSize), stream: window.__remoteMusic.srcObject };
+      } catch (_) { state._duckMusicAn = { an: null, stream: window.__remoteMusic.srcObject }; }
+    }
+    if (state._duckMusicAn && state._duckMusicAn.an) read(state._duckMusicAn.an, state._duckMusicAn.buf);
+  }
+  /* 指数平滑：防断续声源瞬时抖动导致触发/恢复振荡 */
+  state._duckSmooth = state._duckSmooth * 0.7 + remote * 0.3;
+  state._duckLevel = state._duckSmooth;
+  if (!state._duckOn) {
+    state._duckHot = state._duckSmooth > DUCK_ON ? state._duckHot + 1 : 0;
+    if (state._duckHot >= 2 && state.micOn && !_musicMutedMic) {
+      mt.enabled = false;
+      state._duckOn = true;
+      state._duckQuiet = 0;
+      if (!state._duckToasted) {
+        state._duckToasted = true;
+        toast('已开启回声抑制：对方讲话时您的麦克风自动压低；戴耳机则不会触发', 4000);
+      }
+    }
+  } else {
+    state._duckQuiet = state._duckSmooth < DUCK_OFF ? state._duckQuiet + 1 : 0;
+    if (state._duckQuiet >= 6) { // 连续约 1.5 秒安静后恢复
+      state._duckOn = false;
+      state._duckHot = 0;
+      if (state.micOn && !_musicMutedMic) mt.enabled = true;
+    }
+  }
+}
+setInterval(duckTick, 250);
 function micForMusic(muting) {
   if (muting) {
     if (_musicMutedMic) return;
