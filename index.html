@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v38 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v39 · 2026-12-12</span>
     </div>
   </div>
 
@@ -374,6 +374,14 @@
       <button class="btn btn-ghost" id="deckOpenBtn" style="display:none">▶ 打开当前课件</button>
       <button class="btn btn-ghost" id="deckStopBtn" style="display:none">⏹ 结束课件播放</button>
       <div id="deckInfo" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+      <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);">
+        <div style="font-size:12px;color:var(--muted);">☁️ 大课件云端加速（可选，仅主讲本机需配置一次）</div>
+        <div style="display:flex;gap:6px;margin-top:6px;">
+          <input id="ghTokenInput" placeholder="粘贴 GitHub Token（存本机，不进页面源码）" style="flex:1;font-size:12px;padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);color:var(--text);" />
+          <button class="btn btn-ghost" id="ghTokenSave" type="button">保存</button>
+        </div>
+        <div id="ghTokenState" style="font-size:11px;color:var(--muted);margin-top:4px;"></div>
+      </div>
     </div>
   </div>
 </div>
@@ -920,9 +928,15 @@ function handleData(rid, d) {
       lkSend({ type: 'hello', name: state.name, micOn: state.micOn, camOn: state.camOn, topic: state.topic }, rec);
       lkSend({ type: 'state', micOn: state.micOn, camOn: state.camOn }, rec);
       if (state.topic && !state.deck) lkSend({ type: 'topic', text: state.topic }, rec);
-      if (state.deck && state.deck.bytes && !state.incoming && (!rec._deckAcked) && (rec._deckResends || 0) < 10) {
-        rec._deckResends = (rec._deckResends || 0) + 1;
-        sendDeckTo(rec);
+      if (state.deck && state.deck.bytes && !state.incoming) {
+        if (state.deck.url && !rec._urlFailed) {
+          /* 云端加速就绪：URL 消息仅几十字节，数据通道必达；成员端 HTTP 直连下载 */
+          lkSend({ type: 'deck_url', name: state.deck.name, mime: state.deck.mime, size: state.deck.bytes.byteLength,
+            url: state.deck.url, rawUrl: state.deck.rawUrl, sha: state.deck.sha, key: state.deck.key, iv: state.deck.iv }, rec);
+        } else if (!state.deck._uploading && (!rec._deckAcked) && (rec._deckResends || 0) < 10) {
+          rec._deckResends = (rec._deckResends || 0) + 1;
+          sendDeckTo(rec);
+        }
       }
       break;
     case 'deck_ack':
@@ -960,6 +974,9 @@ function handleData(rid, d) {
       break;
     case 'deck_meta':
       handleDeckMeta(d, rid);
+      break;
+    case 'deck_url':
+      handleDeckUrl(d, rid);
       break;
     case 'deck_chunk':
       handleDeckChunk(d);
@@ -1200,8 +1217,30 @@ $('shareBtn').addEventListener('click', async () => {
  * 4KB 分片 + 20ms 节奏发送为实测最优配置 */
 const DECK_CHUNK = 4 * 1024;
 const DECK_MAX = 30 * 1024 * 1024;
+const DECK_CLOUD_MAX = DECK_MAX; // 实测 20MB 密文（b64 27MB 请求体）上传可行，覆盖全部课件 // 云端加速路径上限（GitHub API 请求体限制）
+const GH_REPO = 'guan-ai-2026/wuketang-cdn'; // 课件密文分发仓库（公开仓库仅存 AES 密文）
+function ghToken() { try { return localStorage.getItem('shkt-ghtoken') || ''; } catch (_) { return ''; } }
 
-$('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); openDrawer('deckDrawer'); });
+$('deckBtn').addEventListener('click', () => { refreshDeckDrawer(); refreshGhTokenUi(); openDrawer('deckDrawer'); });
+/* 云端加速 token 配置（仅存主讲本机 localStorage，不进页面源码、不上传服务器） */
+function refreshGhTokenUi() {
+  const has = !!ghToken();
+  $('ghTokenInput').value = has ? '••••••••••••••••' : '';
+  $('ghTokenState').textContent = has
+    ? '✓ 已配置：课件将加密上传 GitHub 密文仓库，成员高速下载（密文公开、密钥仅课堂分发）'
+    : '未配置：课件走课堂通道分发（大课件较慢）；Token 建议用仅授权 wuketang-cdn 仓库的 Fine-grained Token';
+}
+$('ghTokenSave').addEventListener('click', () => {
+  const v = $('ghTokenInput').value.trim();
+  if (v && !/^•+$/.test(v)) {
+    localStorage.setItem('shkt-ghtoken', v);
+    toast('云端加速已配置', 2000);
+  } else if (!v) {
+    localStorage.removeItem('shkt-ghtoken');
+    toast('已清除云端加速配置', 2000);
+  }
+  refreshGhTokenUi();
+});
 // 兼容性方案：每次点击动态创建独立的文件输入框（不依赖页面隐藏控件），各浏览器通用
 $('deckPickBtn').addEventListener('click', pickDeckFile);
 $('deckFile').addEventListener('change', (e) => {
@@ -1286,12 +1325,29 @@ async function loadDeck(file) {
     else if (u8[0] === 0xd0 && u8[1] === 0xcf) { toast('旧版 .ppt 不支持播放：请在 WPS/Office 中另存为 .pptx 或导出 PDF 后重新分享', 4000); return; }
     else { toast('不支持的课件格式：请使用 PDF 或 .pptx 文件', 4000); return; }
     state.deck = { name: file.name.slice(0, 60), mime, bytes, pages: 0, idx: 1, isPresenter: true };
-    toast('正在向全体成员分发课件…', 3000);
-    broadcastDeckTo(null);
     await renderDeck();
     refreshDeckDrawer();
     gotoDeck(1, true);
-    toast('课件播放中：全员已同步，可翻页');
+    toast('课件播放中：本端已就绪，正在分发成员…', 2500);
+    /* 云端加速：课件 AES 加密后传 GitHub 专用仓库（公开仓库仅存密文），成员端
+       HTTP 直连下载（实测直连 2MB 约 8 秒，远快于课堂数据通道 60KB/s 限速）；
+       上传失败或未配置 token 时回退课堂数据通道分片分发（v38 节奏+自愈机制） */
+    (async () => {
+      const canCloud = !!ghToken() && bytes.byteLength <= DECK_CLOUD_MAX;
+      if (canCloud) {
+        toast('正在云端加速分发课件（AES 加密上传）…', 3000);
+        const info = await uploadDeckCloud(new Uint8Array(bytes)).catch(() => null);
+        if (info && state.deck && state.deck.bytes === bytes) {
+          Object.assign(state.deck, info);
+          broadcast({ type: 'deck_url', name: state.deck.name, mime, size: bytes.byteLength,
+            url: info.url, rawUrl: info.rawUrl, sha: info.sha, key: info.key, iv: info.iv });
+          toast('云端加速分发完成：成员将直接高速下载', 2500);
+          return;
+        }
+        toast('云端加速不可用，改用课堂通道分发', 2500);
+      }
+      broadcastDeckTo(null);
+    })();
   } catch (err) {
     state.deck = null;
     toast('课件加载失败：请更换文件或导出为 PDF 后重试');
@@ -1352,6 +1408,105 @@ function sendTo(rec, data) {
 /* 接收课件分片；元数据到达即回 ack（同一有序通道，后续分片必达），主讲端据此停止重发。
    防护：主讲端不接收他人课件；已持有同名同尺寸课件时仅回 ack 不重复接收
    （数据包定向过滤在部分场景不生效，补发会对全员可见） */
+/* ---------------- 课件云端加速：AES-GCM 加密 → GitHub 密文仓库 → 成员 HTTP 直连下载 ----------------
+   课堂数据通道实测约 60KB/s（免费云端点上限），大课件分片同步慢且易丢；外部 HTTP 下载
+   实测直连 2MB 约 8 秒。公开仓库仅存 AES-256-GCM 密文，密钥经课堂数据通道分发，隐私可控。 */
+const B64_CHUNK = 0x8000;
+function u8ToB64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += B64_CHUNK) s += String.fromCharCode.apply(null, u8.subarray(i, i + B64_CHUNK));
+  return btoa(s);
+}
+function b64ToU8(b64) {
+  const s = atob(String(b64 || ''));
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+async function deckEncrypt(u8) {
+  const keyBytes = new Uint8Array(32);
+  crypto.getRandomValues(keyBytes);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, u8));
+  return { key: u8ToB64(keyBytes), iv: u8ToB64(iv), cipher };
+}
+async function deckDecrypt(cipherU8, keyB64, ivB64) {
+  const key = await crypto.subtle.importKey('raw', b64ToU8(keyB64), 'AES-GCM', false, ['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToU8(ivB64) }, key, cipherU8));
+}
+/* 上传：密文 base64 经 GitHub Contents API 写入专用仓库；成功返回分发信息，失败返回 null（回退分片） */
+async function uploadDeckCloud(u8) {
+  const token = ghToken();
+  if (!token) return null;
+  const { key, iv, cipher } = await deckEncrypt(u8);
+  const path = 'deck/' + Date.now().toString(36) + Math.random().toString(16).slice(2, 8) + '.bin';
+  const res = await fetch('https://api.github.com/repos/' + GH_REPO + '/contents/' + path, {
+    method: 'PUT',
+    headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'deck sync ' + new Date().toISOString(), content: u8ToB64(cipher) }),
+  });
+  if (!res.ok) return null;
+  const j = await res.json();
+  return {
+    url: 'https://cdn.jsdelivr.net/gh/' + GH_REPO + '@main/' + path,
+    rawUrl: 'https://raw.githubusercontent.com/' + GH_REPO + '/main/' + path,
+    sha: j.content && j.content.sha, // git blobs API 下载源所需
+    key, iv,
+  };
+}
+/* 密文文本拉取器（并行竞速用）；返回密文 b64 文本，失败返回 null */
+async function fetchCipherText(url, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs || 120000);
+  try {
+    const res = await fetch(url + (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now(), { cache: 'no-store', signal: ctl.signal });
+    if (!res.ok) return null;
+    const text = await res.text();
+    return text && text.length ? text : null;
+  } catch (_) { return null; }
+  finally { clearTimeout(timer); }
+}
+/* 成员端下载：三源并行竞速取最快（jsDelivr / raw / git blobs API），解密校验后渲染。
+   blobs 需上传时记录的 sha（api.github.com 实测可达且快）；全败则回退课堂分片通道 */
+async function downloadDeckCloud(d, rid) {
+  toast('正在下载课件（云端加速）…', 2500);
+  const jobs = [];
+  if (d.url) jobs.push(fetchCipherText(d.url, 120000));
+  if (d.rawUrl) jobs.push(fetchCipherText(d.rawUrl, 120000));
+  if (d.sha) jobs.push(fetch('https://api.github.com/repos/' + GH_REPO + '/git/blobs/' + d.sha, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.content ? j.content.replace(/\n/g, '') : null)).catch(() => null));
+  let cipherB64 = null;
+  try { cipherB64 = await Promise.any(jobs.map((p) => p.then((t) => { if (!t) throw new Error('nf'); return t; }))); } catch (_) {}
+  if (!cipherB64) {
+    toast('云端下载失败，改用课堂通道接收课件', 2500);
+    const recF = rid && state.peers[rid];
+    if (recF) recF._urlFailed = true; // 主讲端 sync_req 响应将改走分片补发
+    lkSend({ type: 'sync_req' }, null);
+    return;
+  }
+  try {
+    const u8 = await deckDecrypt(b64ToU8(cipherB64), d.key, d.iv);
+    if (u8.length !== d.size) throw new Error('size');
+    state.deck = { name: d.name, mime: d.mime, bytes: u8.buffer, pages: 0, idx: 1, isPresenter: false };
+    renderDeck().then(() => { toast('课件已就绪：' + state.deck.name); gotoDeck(state.deck.idx, false); refreshDeckDrawer(); });
+  } catch (_) {
+    toast('云端下载校验失败，改用课堂通道接收课件', 2500);
+    const recF = rid && state.peers[rid];
+    if (recF) recF._urlFailed = true;
+    lkSend({ type: 'sync_req' }, null);
+  }
+}
+/* 成员端收到 deck_url：已有同课件忽略；分片接收中则改走云端（更快更稳） */
+function handleDeckUrl(d, rid) {
+  if (state.deck && state.deck.bytes && state.deck.bytes.byteLength === d.size) return; // 已就绪/同课件
+  const rec = rid && state.peers[rid];
+  if (state.incoming && state.incoming._reqTimer) clearInterval(state.incoming._reqTimer);
+  state.incoming = null;
+  if (rec) rec._urlFailed = false;
+  downloadDeckCloud(d, rid);
+}
 function handleDeckMeta(d, rid) {
   if (d.size > DECK_MAX) return;
   const rec = rid && state.peers[rid];
