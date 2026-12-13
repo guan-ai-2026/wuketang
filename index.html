@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v45 · 2026-12-13</span>
+      <span style="color:#6c7694">应用版本 v46 · 2026-12-13</span>
     </div>
   </div>
 
@@ -767,14 +767,78 @@ async function publishMyTracks() {
     const audioTrack = state.myStream && state.myStream.getAudioTracks()[0];
     if (audioTrack) state.pubAudio = await room.localParticipant.publishTrack(audioTrack, LK_AUDIO_PUB);
     const videoTrack = state.myStream && state.myStream.getVideoTracks()[0];
-    if (videoTrack && state.camOn) state.pubVideo = await room.localParticipant.publishTrack(videoTrack, LK_VIDEO_PUB);
+    if (videoTrack && state.camOn) {
+      state.pubVideo = await room.localParticipant.publishTrack(videoTrack, LK_VIDEO_PUB);
+      if (state._netTier) applyVideoTier(state._netTier); // v46：重连后沿用弱网档位
+    }
   } catch (e) { toast('媒体发布异常：' + String((e && e.message) || e).slice(0, 60), 3000); }
 }
 async function lkPublishVideo(track) {
   try {
     state.pubVideo = await state.room.localParticipant.publishTrack(track, LK_VIDEO_PUB);
+    if (state._netTier) applyVideoTier(state._netTier);
   } catch (_) {}
 }
+/* ---------------- v46 弱网自适应：语音优先 ----------------
+ * 真连实测 Japan 节点下行丢包约 25%、Opus PLC 插值占 20%~36%；
+ * 降码率/停视频/RED 均无法降低链路固有丢包率，断续来自丢包隐藏。
+ * 故各端依据自身下行丢包自动降低「本端发布视频」码率，多端协同减轻拥塞、让路音频。
+ * 仅改 RTCRtpSender 的 maxBitrate，无需重协商，可逆；不动抑制与音乐闪避逻辑。 */
+const NET_TICK_MS = 3000;
+const NET_LOSS_HIGH = 0.10;   // 连续 2 次超过则降一档
+const NET_LOSS_LOW = 0.04;    // 连续 3 次低于则升一档
+const VIDEO_TIERS = [220000, 120000, 60000];
+state._netTier = 0;
+state._netLoss = 0;
+state._netConceal = 0;
+state._netLast = null;
+state._netHigh = 0;
+state._netLow = 0;
+state._netBusy = false;
+function currentVideoBitrate() { return VIDEO_TIERS[state._netTier] || VIDEO_TIERS[0]; }
+async function applyVideoTier(tier) {
+  try {
+    const s = state.pubVideo && state.pubVideo.track && state.pubVideo.track.sender;
+    if (!s) return false;
+    const pr = s.getParameters();
+    if (!pr.encodings || !pr.encodings[0]) return false;
+    pr.encodings[0].maxBitrate = VIDEO_TIERS[tier] || VIDEO_TIERS[0];
+    await s.setParameters(pr);
+    state._netTier = tier;
+    return true;
+  } catch (_) { return false; }
+}
+async function netTick() {
+  if (state._netBusy || !state.room || state.room.state !== 'connected') return;
+  state._netBusy = true;
+  try {
+    const pm = state.room.engine && state.room.engine.pcManager;
+    const pc = pm && pm.subscriber && pm.subscriber.pc;
+    if (!pc) return;
+    const st = await pc.getStats();
+    let lost = 0, recv = 0, concealed = 0;
+    st.forEach((s) => { if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+      lost += s.packetsLost || 0; recv += s.packetsReceived || 0; concealed += s.concealedSamples || 0;
+    } });
+    const last = state._netLast;
+    state._netLast = { lost, recv, concealed, at: Date.now() };
+    if (!last) return; // 首次仅建立基线
+    const dLost = Math.max(0, lost - last.lost), dRecv = Math.max(0, recv - last.recv);
+    const dConceal = Math.max(0, concealed - last.concealed);
+    const secs = Math.max(0.1, (Date.now() - last.at) / 1000);
+    state._netLoss = dLost / Math.max(1, dLost + dRecv);
+    state._netConceal = Math.min(1, (dConceal / 48000) / secs);
+    if (state._netLoss > NET_LOSS_HIGH) { state._netHigh++; state._netLow = 0; }
+    else if (state._netLoss < NET_LOSS_LOW) { state._netLow++; state._netHigh = 0; }
+    else { state._netHigh = 0; state._netLow = 0; }
+    if (state._netHigh >= 2 && state._netTier < VIDEO_TIERS.length - 1) {
+      state._netHigh = 0; await applyVideoTier(state._netTier + 1);
+    } else if (state._netLow >= 3 && state._netTier > 0) {
+      state._netLow = 0; await applyVideoTier(state._netTier - 1);
+    }
+  } catch (_) {} finally { state._netBusy = false; }
+}
+setInterval(netTick, NET_TICK_MS);
 /* SDK room.remoteParticipants 实为 Map（无公开 getter），统一转数组使用 */
 function lkRemoteList() {
   const rp = state.room && state.room.remoteParticipants;
@@ -1776,8 +1840,13 @@ async function collectDiag() {
       + ' · 下行丢包=' + (recv + lost ? (Math.round(lost / (recv + lost) * 1000) / 10) + '%' : '未知')
       + ' · 抑制轮询=' + DUCK_POLL_MS + 'ms'
       + ' · 插话恢复≈' + (REMOTE_HOLD_MS + CLOUD_HOLD_MS + DUCK_RESUME_MS) + 'ms'
-      + ' · 视频单层' + Math.round(LK_VIDEO_PUB.videoEncoding.maxBitrate / 1000) + 'kbps / RED开');
+      + ' · 视频码率=' + Math.round(currentVideoBitrate() / 1000) + 'kbps / RED开');
   } catch (_) {}
+  lines.push('【通话质量】下行丢包=' + (Math.round((state._netLoss || 0) * 1000) / 10) + '%'
+    + ' · 语音插值=' + (Math.round((state._netConceal || 0) * 1000) / 10) + '%'
+    + ' · 视频码率=' + Math.round(currentVideoBitrate() / 1000) + 'kbps（档位' + state._netTier + '/' + (VIDEO_TIERS.length - 1) + '）'
+    + ' · 弱网让路=' + (state._netTier > 0 ? '生效（音频优先）' : '未触发')
+    + (state._netLoss > 0.2 ? ' · ⚠丢包偏高，属跨境链路物理约束' : ''));
   for (const [rid, r] of Object.entries(state.peers)) {
     const p = lkRemoteList().find((x) => x.identity === rid);
     const q = p ? { excellent: '优', good: '良', poor: '差', lost: '失联', unknown: '未知' }[p.connectionQuality] || p.connectionQuality : '未知';
