@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v44 · 2026-12-13</span>
+      <span style="color:#6c7694">应用版本 v45 · 2026-12-13</span>
     </div>
   </div>
 
@@ -753,19 +753,26 @@ async function joinLK() {
   }
 }
 /* 发布本端媒体轨道（麦克风/摄像头）；文字模式无轨道则跳过 */
+/* v45：弱网优先语音。SDK 默认视频 simulcast 双层约 625kbps，在 180ms RTT、
+   约 10% 丢包链路上持续抢占音频带宽，故改单层低码率；音频明确开 RED（抗丢包冗余）。
+   DTX 保持开：实测关闭后静音期仍恒定发包，SFU 会把底噪持续上报为活跃说话者，
+   进而长期占用云端保持状态、使音乐闪避无法复位（v42 回归 S5a/S7 失败）。 */
+const LK_AUDIO_PUB = { source: LivekitClient.Track.Source.Microphone, dtx: true, red: true };
+const LK_VIDEO_PUB = { source: LivekitClient.Track.Source.Camera, simulcast: false,
+  videoEncoding: { maxBitrate: 220000, maxFramerate: 15, scaleResolutionDownBy: 2 } };
 async function publishMyTracks() {
   const room = state.room;
   if (!room) return;
   try {
     const audioTrack = state.myStream && state.myStream.getAudioTracks()[0];
-    if (audioTrack) state.pubAudio = await room.localParticipant.publishTrack(audioTrack, { source: LivekitClient.Track.Source.Microphone });
+    if (audioTrack) state.pubAudio = await room.localParticipant.publishTrack(audioTrack, LK_AUDIO_PUB);
     const videoTrack = state.myStream && state.myStream.getVideoTracks()[0];
-    if (videoTrack && state.camOn) state.pubVideo = await room.localParticipant.publishTrack(videoTrack, { source: LivekitClient.Track.Source.Camera });
+    if (videoTrack && state.camOn) state.pubVideo = await room.localParticipant.publishTrack(videoTrack, LK_VIDEO_PUB);
   } catch (e) { toast('媒体发布异常：' + String((e && e.message) || e).slice(0, 60), 3000); }
 }
 async function lkPublishVideo(track) {
   try {
-    state.pubVideo = await state.room.localParticipant.publishTrack(track, { source: LivekitClient.Track.Source.Camera });
+    state.pubVideo = await state.room.localParticipant.publishTrack(track, LK_VIDEO_PUB);
   } catch (_) {}
 }
 /* SDK room.remoteParticipants 实为 Map（无公开 getter），统一转数组使用 */
@@ -1742,6 +1749,35 @@ async function collectDiag() {
       + ' · 麦克风全程保持开启（三方通话不受影响）'
       + (state.pubMusic ? ' · 音乐轨 128kbps 立体声 / DTX关' : state._musicFromRid ? ' · 接收成员音乐轨' : '')
     : '未播放'));
+  /* v45：通话延迟可观测——把网络侧物理延迟与抑制侧逻辑延迟分开呈现 */
+  try {
+    const pm = state.room && state.room.engine && state.room.engine.pcManager;
+    const pcs = [];
+    if (pm && pm.publisher && pm.publisher.pc) pcs.push(pm.publisher.pc);
+    if (pm && pm.subscriber && pm.subscriber.pc) pcs.push(pm.subscriber.pc);
+    let rtt = null; const bufMs = []; let lost = 0, recv = 0;
+    for (const pc of pcs) {
+      const st = await pc.getStats();
+      st.forEach((s) => {
+        if (s.type === 'candidate-pair' && s.state === 'succeeded' && typeof s.currentRoundTripTime === 'number'
+          && (rtt === null || s.currentRoundTripTime < rtt)) rtt = s.currentRoundTripTime;
+        if (s.type === 'inbound-rtp' && s.kind === 'audio' && s.jitterBufferEmittedCount) {
+          bufMs.push(Math.round(s.jitterBufferDelay / s.jitterBufferEmittedCount * 1000));
+          lost += s.packetsLost || 0; recv += s.packetsReceived || 0;
+        }
+      });
+    }
+    let region = '';
+    try { region = (state.room.serverInfo && state.room.serverInfo.region) || ''; } catch (_) {}
+    lines.push('【通话延迟】区域=' + (region || '未知')
+      + (region === 'Japan' ? '（境外节点，国内往返约180ms，属网络物理延迟）' : '')
+      + ' · 网络往返=' + (rtt === null ? '未知' : Math.round(rtt * 1000) + 'ms')
+      + ' · 音频缓冲=' + (bufMs.length ? Math.max.apply(null, bufMs) + 'ms' : '未知')
+      + ' · 下行丢包=' + (recv + lost ? (Math.round(lost / (recv + lost) * 1000) / 10) + '%' : '未知')
+      + ' · 抑制轮询=' + DUCK_POLL_MS + 'ms'
+      + ' · 插话恢复≈' + (REMOTE_HOLD_MS + CLOUD_HOLD_MS + DUCK_RESUME_MS) + 'ms'
+      + ' · 视频单层' + Math.round(LK_VIDEO_PUB.videoEncoding.maxBitrate / 1000) + 'kbps / RED开');
+  } catch (_) {}
   for (const [rid, r] of Object.entries(state.peers)) {
     const p = lkRemoteList().find((x) => x.identity === rid);
     const q = p ? { excellent: '优', good: '良', poor: '差', lost: '失联', unknown: '未知' }[p.connectionQuality] || p.connectionQuality : '未知';
@@ -1918,11 +1954,14 @@ function audioStallHit() {
    音乐发布者可能因音乐轨被 SFU 判为"持续说话者"，故从说话者集合中排除；
    音乐闪避（有人说话压低音乐至 30%）沿用 v42 逻辑。 */
 const DUCK_SPEAKER_LEVEL = 0.02; // 云端他人说话判定（SFU audioLevel 0~1，覆盖小声说话）
-const DUCK_RESUME_MS = 1000;     // 双信号均静默多久后恢复发送
+const DUCK_RESUME_MS = 250;      // 双信号均静默多久后恢复发送（v45：1000→250，缩短对话空档）
 const REMOTE_VOICE_RMS = 0.05;   // 本地下行轨电平判定（补充 SFU 上报间歇；高于采集底噪）
 const LOCAL_TALK_RMS = 0.05;     // 本端插话判定（克隆轨，抑制期间仍可采集）
 const REMOTE_HOLD_MS = 400;      // 下行信号短时保持，覆盖语句停顿瞬间的电平归零
-const TALK_CONFIRM_TICKS = 4;    // 本端插话连续确认（4×120ms），过滤外放回声与房间混响
+const TALK_CONFIRM_TICKS = 4;    // 本端插话连续确认（4×80ms），过滤外放回声与房间混响
+const CLOUD_HOLD_MS = 600;       // 云端活跃说话者上报的本地保持上限（SFU 事件实测滞后约 1s，不再无限等待）
+const DUCK_POLL_MS = 80;         // 抑制决策轮询（v45：120→80ms）
+const DUCK_RELEASE_GUARD_MS = 300; // 恢复后短时重抑制门槛，防底噪抖动反复开关（强信号仍即时抑制）
 const LOCAL_VOICE_RMS = 0.045;   // 音乐闪避用的本机麦克风电平判定
 const MUSIC_DUCK_RATIO = 0.3;    // 说话时音乐音量比例
 const MUSIC_DUCK_RESUME_MS = 1000; // 说完多久恢复音乐音量（滞回，防音量抖动）
@@ -1938,6 +1977,9 @@ state._localTalk = 0;
 state._remoteHoldUntil = 0;
 state._remoteHoldOn = false;
 state._talkStreak = 0;
+state._cloudActiveUntil = 0;
+state._duckReleaseAt = 0;
+state._musicDuckStreak = 0;
 let _localVoiceCtx = null, _localVoiceAn = null, _localVoiceBuf = null, _localVoiceSrc = null, _localVoiceTrack = null, _voiceProbe = null;
 let _remoteVoiceCtx = null, _remoteVoiceAn = null, _remoteVoiceBuf = null, _remoteVoiceSrcs = [], _remoteVoiceKey = '';
 function musicPublisherRid() {
@@ -2040,20 +2082,34 @@ function duckTick() {
   /* v44：下行信号短时保持。语句停顿瞬间电平归零而云端仍在上报说话者，
      瞬时值会误判"对方已说完"并放行本端，形成回响窗口 */
   const remoteActive = effRemote > REMOTE_VOICE_RMS || Date.now() < (state._remoteHoldUntil || 0);
-  const othersActive = speaking.length > 0 || remoteActive;
+  /* v45：云端活跃说话者事件由 SFU 计算，真连实测 A 说→B 首次上报滞后 963ms；
+     若等 speaking 数组清空才放行，插话恢复需约 2.5 秒，对话节奏错乱（"不能同步"）。
+     改为本地保持上限 CLOUD_HOLD_MS：见到云端说话者后最多保持 600ms，
+     与下行保持 400ms 叠加仍覆盖语句停顿，不会重现 v44 的回响窗口 */
+  if (state._musicPlaying) state._cloudActiveUntil = 0;
+  else if (speaking.length > 0) state._cloudActiveUntil = Date.now() + CLOUD_HOLD_MS;
+  /* 音乐期间沿用 v44 的云端瞬时判定：600ms 保持会填满 SFU 上报间隙，
+     使音乐闪避的 1s 滞回永远无法攒满（v42 回归 S5a/S7 失败） */
+  const cloudActive = state._musicPlaying ? speaking.length > 0 : Date.now() < (state._cloudActiveUntil || 0);
+  const othersActive = cloudActive || remoteActive;
   /* 插话放行三重约束：云端无说话者 + 下行（含保持）静默 + 连续确认。
      克隆轨会采集到本机外放的对方语音与房间混响，须防止把回声误判为人声 */
-  if (lLvl > LOCAL_TALK_RMS && speaking.length === 0 && !remoteActive) state._talkStreak = (state._talkStreak || 0) + 1;
-  else if (speaking.length > 0 || remoteActive) state._talkStreak = 0;
+  if (lLvl > LOCAL_TALK_RMS && !cloudActive && !remoteActive) state._talkStreak = (state._talkStreak || 0) + 1;
+  else if (cloudActive || remoteActive) state._talkStreak = 0;
   /* lLvl 瞬时抖动不清零，只有明确出现对方信号才重置，避免真人插话被偶发底噪打断 */
   const localTalk = state._talkStreak >= TALK_CONFIRM_TICKS;
   if (state._duckOn && localTalk) {
     /* 语音优先：本端明确插话立即放行，不被他人尾音或 SFU 上报延迟卡住 */
     state._duckOn = false;
     state._duckQuietAt = 0;
+    state._duckReleaseAt = Date.now() + DUCK_RELEASE_GUARD_MS;
     if (state.micOn) mt.enabled = true;
   } else if (!state._duckOn) {
-    if (othersActive && state.micOn && !localTalk) {
+    /* v45：恢复后 300ms 内，仅云端明确说话者或下行强电平可重新抑制，
+       避免底噪/保持状态的瞬时抖动造成麦克风反复开关（听感断续） */
+    const guarded = Date.now() < (state._duckReleaseAt || 0);
+    const strongSignal = speaking.length > 0 || effRemote > REMOTE_VOICE_RMS * 2;
+    if (othersActive && state.micOn && !localTalk && (!guarded || strongSignal)) {
       mt.enabled = false;
       state._duckOn = true;
       state._duckQuietAt = 0;
@@ -2069,6 +2125,7 @@ function duckTick() {
       if (Date.now() - state._duckQuietAt >= DUCK_RESUME_MS) {
         state._duckOn = false;
         state._duckQuietAt = 0;
+        state._duckReleaseAt = Date.now() + DUCK_RELEASE_GUARD_MS;
         if (state.micOn) mt.enabled = true;
       }
     }
@@ -2076,7 +2133,11 @@ function duckTick() {
   /* 音乐闪避：他人讲话（云端/本地下行）或本机讲话时压低音乐 */
   if (state._musicPlaying) {
     const shouldDuck = othersActive || (lLvl > LOCAL_VOICE_RMS && !remoteActive);
-    if (shouldDuck) {
+    /* v45：轮询加密到 80ms 后，单个 tick 的本机电平尖峰会不断重置 1s 恢复滞回，
+       使音乐音量长期压在 30%（v42 回归 S7 失败）。连续 2 tick 确认才续期 */
+    if (shouldDuck) state._musicDuckStreak = (state._musicDuckStreak || 0) + 1;
+    else state._musicDuckStreak = 0;
+    if (state._musicDuckStreak >= 2) {
       state._musicDuckQuietAt = 0;
       if (!state._musicDuck) { state._musicDuck = true; applyMusicVolume(); }
     } else if (state._musicDuck) {
@@ -2089,7 +2150,7 @@ function duckTick() {
     }
   }
 }
-setInterval(duckTick, 120);
+setInterval(duckTick, DUCK_POLL_MS);
 /* 兼容既有调用点：不再硬静音麦克风，仅标记音乐播放状态并驱动音量闪避 */
 function micForMusic(muting) {
   if (state._musicPlaying === !!muting) return;
