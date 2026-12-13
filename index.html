@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v42 · 2026-12-13</span>
+      <span style="color:#6c7694">应用版本 v43 · 2026-12-13</span>
     </div>
   </div>
 
@@ -681,11 +681,13 @@ async function start() {
   try {
     state.myStream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-      audio: { echoCancellation: true, noiseSuppression: true },
+      /* v43：关闭降噪（NS 会把近端语音压得发闷偏小），显式开启自动增益；
+         声学回声由 AEC 与云端/本地双信号半双工共同抑制 */
+      audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true },
     });
   } catch (e1) {
     try {
-      state.myStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.myStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
       state.camOn = false;
       toast('未获得摄像头权限，已切换为纯语音模式');
   } catch (e2) {
@@ -1719,7 +1721,7 @@ async function collectDiag() {
     : '未建立'));
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   const ms = mt && mt.getSettings ? mt.getSettings() : null;
-  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') : '') : '无（文字模式，未授权麦克风！）' + (state._micErr ? ' 失败类型=' + state._micErr.name + ' 重试=' + state._micRetries + '/5' : '')));
+  lines.push('【我的麦克风】' + (mt ? '有轨 启用=' + mt.enabled + ' 采集静音=' + mt.muted + ' 状态=' + mt.readyState + (ms ? ' | 回声消除=' + (ms.echoCancellation === true ? '开 ✓' : ms.echoCancellation === false ? '关（易产生回声）' : '未知') + ' | 降噪=' + (ms.noiseSuppression === false ? '关（语音清晰）' : '开') + ' | 自动增益=' + (ms.autoGainControl === true ? '开 ✓' : '关') : '') : '无（文字模式，未授权麦克风！）' + (state._micErr ? ' 失败类型=' + state._micErr.name + ' 重试=' + state._micRetries + '/5' : '')));
   lines.push('【我的发布】' + (state.pubAudio ? '音频轨 ✓' : '无音频轨') + ' · ' + (state.pubVideo ? '视频轨 ✓' : '无视频轨') + (state.pubScreen ? ' · 屏幕共享 ✓' : ''));
   lines.push('【音乐播放】' + (audioEl
     ? (audioEl.paused ? '已暂停' : audioEl.ended ? '已结束' : '播放中')
@@ -1729,9 +1731,11 @@ async function collectDiag() {
       + (_audioPendingPlay ? ' | ⚠待手势解锁（轻点屏幕任意位置）' : '')
     : (window.__remoteMusic ? '实时接收成员音乐中' + (window.__remoteMusic.paused ? '（已挂起，轻点屏幕恢复）' : '') : '无'))
   );
-  lines.push('【回声抑制】' + (state._duckOn
-    ? '生效中（他人说话时本端发送已自动压低；远端音量=' + (Math.round(state._duckLevel * 100) / 10) + '%，信号源=云端活跃说话者）'
-    : '待机（当前无他人说话，远端音量=' + (Math.round(state._duckLevel * 100) / 10) + '%）'));
+  lines.push('【回声抑制】' + (state._duckOn ? '生效中（本端发送已压低）' : '待机（本端可讲话）')
+    + ' · 云端说话者=' + (Math.round(state._duckLevel * 100) / 10) + '%'
+    + ' · 本地下行=' + (Math.round((state._remoteLevel || 0) * 1000) / 10) + '%'
+    + ' · 本端插话=' + (Math.round((state._localTalk || 0) * 1000) / 10) + '%'
+    + ' · 信号源=云端活跃说话者+本地下行（双信号）');
   lines.push('【音乐闪避】' + (state._musicPlaying
     ? (state._musicDuck ? '生效中（有人说话，音乐压低至30%）' : '待机（无人说话，音乐音量=' + $('audioVol').value + '%）')
       + ' · 麦克风全程保持开启（三方通话不受影响）'
@@ -1900,19 +1904,23 @@ function audioStallHit() {
     syncAudioButtons();
   }, 1200);
 }
-/* ---------------- 语音优先（v42：音乐期间保持三方通话清晰） ----------------
-   v37 起音乐播放会硬静音全员麦克风（state.micOn=false + track.enabled=false），
-   三方一旦放音乐即无人可讲话，这是"播放音乐时三方不清晰"的主因。
-   v41 回声抑制已改用云端活跃说话者（SFU 基于 RTP 音量，信号稳定）。
-   v42 在同一信号上做两件事：
-     ① 回声抑制：他人说话时临时关闭本端发送（半双工），静默 2 秒后恢复；
-     ② 音乐闪避（ducking）：有人说话时把音乐压低，说完恢复，人声优先。
-   音乐发布者可能因音乐轨被 SFU 判为"持续说话者"，故从说话者集合中排除，
-   避免成员端麦克风被音乐长期压低；发布者本人讲话由其本机麦克风电平识别，
-   本机电平会同步压低本机播放与已发布的音乐轨，成员端自然听清。 */
-const DUCK_SPEAKER_LEVEL = 0.05; // 他人说话判定（SFU audioLevel 0~1）
-const DUCK_RESUME_MS = 2000;     // 无人说话持续多久后恢复发送
-const LOCAL_VOICE_RMS = 0.045;   // 本机麦克风电平判定（本地轨，检测稳定）
+/* ---------------- 语音优先（v43：三方通话音量与回声治理） ----------------
+   v41 抑制仅依赖云端 ActiveSpeakersChanged：阈值 0.05、轮询 300ms、静默 2 秒，
+   真人小声说话时 SFU 上报易中断，一旦中断即恢复麦克风，对方仍外放说话便产生回声；
+   且硬静音期间无法感知本端插话，说完需约 4 秒才放行，语音被吞、听感偏小。
+   v43 三处改进：
+     ① 双信号融合：云端活跃说话者 + 本地下行播放轨电平（或逻辑），
+        SFU 上报间歇期仍维持抑制，回声不再时有时无；
+     ② 语音优先即时放行：本端麦克风克隆轨（enabled 独立于原轨）在硬静音期间
+        仍能采集电平，检测到插话立即恢复发送，无需等待静默窗口；
+     ③ 采集侧关闭 noiseSuppression、开启 autoGainControl，语音不再发闷偏小。
+   音乐发布者可能因音乐轨被 SFU 判为"持续说话者"，故从说话者集合中排除；
+   音乐闪避（有人说话压低音乐至 30%）沿用 v42 逻辑。 */
+const DUCK_SPEAKER_LEVEL = 0.02; // 云端他人说话判定（SFU audioLevel 0~1，覆盖小声说话）
+const DUCK_RESUME_MS = 1000;     // 双信号均静默多久后恢复发送
+const REMOTE_VOICE_RMS = 0.05;   // 本地下行轨电平判定（补充 SFU 上报间歇；高于采集底噪）
+const LOCAL_TALK_RMS = 0.05;     // 本端插话判定（克隆轨，抑制期间仍可采集）
+const LOCAL_VOICE_RMS = 0.045;   // 音乐闪避用的本机麦克风电平判定
 const MUSIC_DUCK_RATIO = 0.3;    // 说话时音乐音量比例
 const MUSIC_DUCK_RESUME_MS = 1000; // 说完多久恢复音乐音量（滞回，防音量抖动）
 state._speakers = [];
@@ -1922,7 +1930,10 @@ state._duckLevel = 0;
 state._musicPlaying = false;
 state._musicDuck = false;
 state._musicDuckQuietAt = 0;
-let _localVoiceCtx = null, _localVoiceAn = null, _localVoiceBuf = null, _localVoiceSrc = null, _localVoiceTrack = null;
+state._remoteLevel = 0;
+state._localTalk = 0;
+let _localVoiceCtx = null, _localVoiceAn = null, _localVoiceBuf = null, _localVoiceSrc = null, _localVoiceTrack = null, _voiceProbe = null;
+let _remoteVoiceCtx = null, _remoteVoiceAn = null, _remoteVoiceBuf = null, _remoteVoiceSrcs = [], _remoteVoiceKey = '';
 function musicPublisherRid() {
   return state._musicFromRid || (state.pubMusic ? state.identity : null);
 }
@@ -1935,16 +1946,20 @@ function voiceSpeakers() {
 function duckRemoteSpeaking() { return voiceSpeakers(); }
 function localVoiceLevel() {
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
-  if (!mt || !mt.enabled || mt.readyState !== 'live') return 0;
+  if (!mt || mt.readyState !== 'live') return 0;
   try {
     if (!_localVoiceAn || _localVoiceTrack !== mt) {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return 0;
       /* 麦克风轨被替换（权限重试/重连）时重建分析器，避免一直读旧轨 */
       if (_localVoiceSrc) { try { _localVoiceSrc.disconnect(); } catch (_) {} }
+      if (_voiceProbe) { try { _voiceProbe.stop(); } catch (_) {} }
       if (!_localVoiceCtx) _localVoiceCtx = new AC();
       _localVoiceTrack = mt;
-      _localVoiceSrc = _localVoiceCtx.createMediaStreamSource(new MediaStream([mt]));
+      /* v43：克隆轨 enabled 独立于原轨——原轨被硬静音抑制时仍可感知本端插话 */
+      _voiceProbe = mt.clone();
+      _voiceProbe.enabled = true;
+      _localVoiceSrc = _localVoiceCtx.createMediaStreamSource(new MediaStream([_voiceProbe]));
       _localVoiceAn = _localVoiceCtx.createAnalyser();
       _localVoiceAn.fftSize = 1024;
       _localVoiceSrc.connect(_localVoiceAn);
@@ -1955,6 +1970,39 @@ function localVoiceLevel() {
     let sum = 0;
     for (let i = 0; i < _localVoiceBuf.length; i++) { const v = (_localVoiceBuf[i] - 128) / 128; sum += v * v; }
     return Math.sqrt(sum / _localVoiceBuf.length);
+  } catch (_) { return 0; }
+}
+/* v43：本地下行播放轨电平——云端活跃说话者上报间歇期的补充信号。
+   只读取 tile 内 video 的 srcObject，不改动播放链路（避免增益流中断播放与干扰 AEC 参考）。 */
+function remoteVoiceLevel() {
+  try {
+    const tracks = [];
+    document.querySelectorAll('.tile.remote video').forEach((v) => {
+      const s = v.srcObject;
+      if (s) s.getAudioTracks().forEach((t) => { if (t.readyState === 'live') tracks.push(t); });
+    });
+    if (!tracks.length) return 0;
+    const key = tracks.map((t) => t.id).join(',');
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return 0;
+    if (!_remoteVoiceAn || key !== _remoteVoiceKey) {
+      if (!_remoteVoiceCtx) _remoteVoiceCtx = new AC();
+      _remoteVoiceSrcs.forEach((s) => { try { s.disconnect(); } catch (_) {} });
+      _remoteVoiceSrcs = [];
+      _remoteVoiceAn = _remoteVoiceCtx.createAnalyser();
+      _remoteVoiceAn.fftSize = 1024;
+      _remoteVoiceBuf = new Uint8Array(_remoteVoiceAn.fftSize);
+      tracks.forEach((t) => {
+        const s = _remoteVoiceCtx.createMediaStreamSource(new MediaStream([t]));
+        s.connect(_remoteVoiceAn); _remoteVoiceSrcs.push(s);
+      });
+      _remoteVoiceKey = key;
+    }
+    if (_remoteVoiceCtx.state === 'suspended') { try { _remoteVoiceCtx.resume(); } catch (_) {} return 0; }
+    _remoteVoiceAn.getByteTimeDomainData(_remoteVoiceBuf);
+    let sum = 0;
+    for (let i = 0; i < _remoteVoiceBuf.length; i++) { const v = (_remoteVoiceBuf[i] - 128) / 128; sum += v * v; }
+    return Math.sqrt(sum / _remoteVoiceBuf.length);
   } catch (_) { return 0; }
 }
 function applyMusicVolume() {
@@ -1968,10 +2016,26 @@ function duckTick() {
   if (!state.joined || !state.room) return;
   const mt = state.myStream && state.myStream.getAudioTracks()[0];
   if (!mt) return;
-  const speaking = duckRemoteSpeaking();
+  const speaking = duckRemoteSpeaking();          // 云端活跃说话者
+  const rLvl = remoteVoiceLevel();                // 本地下行电平（补充信号）
+  const lLvl = localVoiceLevel();                 // 本端插话（克隆轨，抑制期间可读）
   state._duckLevel = speaking.length ? Math.max.apply(null, speaking.map((p) => p.audioLevel)) : 0;
-  if (!state._duckOn) {
-    if (speaking.length && state.micOn) {
+  state._remoteLevel = rLvl;
+  state._localTalk = lLvl;
+  /* 音乐播放期间本机外放的音乐会混入下行轨，补充信号无法区分音乐与人声，
+     此时退回云端信号（v42 语义），由音乐闪避承担语音优先 */
+  const effRemote = state._musicPlaying ? 0 : rLvl;
+  const othersActive = speaking.length > 0 || effRemote > REMOTE_VOICE_RMS;
+  /* 克隆轨会采集到本机扬声器外放的对方语音（回声），故插话放行须以本地下行静默为前提，
+     否则会把回声误判为人声而放开发送，回声复发 */
+  const localTalk = lLvl > LOCAL_TALK_RMS && effRemote <= REMOTE_VOICE_RMS;
+  if (state._duckOn && localTalk) {
+    /* 语音优先：本端明确插话立即放行，不被他人尾音或 SFU 上报延迟卡住 */
+    state._duckOn = false;
+    state._duckQuietAt = 0;
+    if (state.micOn) mt.enabled = true;
+  } else if (!state._duckOn) {
+    if (othersActive && state.micOn && !localTalk) {
       mt.enabled = false;
       state._duckOn = true;
       state._duckQuietAt = 0;
@@ -1981,17 +2045,19 @@ function duckTick() {
       }
     }
   } else {
-    if (speaking.length) { state._duckQuietAt = 0; return; }
-    if (!state._duckQuietAt) state._duckQuietAt = Date.now();
-    if (Date.now() - state._duckQuietAt >= DUCK_RESUME_MS) {
-      state._duckOn = false;
-      state._duckQuietAt = 0;
-      if (state.micOn) mt.enabled = true;
+    if (othersActive) { state._duckQuietAt = 0; }
+    else {
+      if (!state._duckQuietAt) state._duckQuietAt = Date.now();
+      if (Date.now() - state._duckQuietAt >= DUCK_RESUME_MS) {
+        state._duckOn = false;
+        state._duckQuietAt = 0;
+        if (state.micOn) mt.enabled = true;
+      }
     }
   }
-  /* 音乐闪避：他人讲话（云端）或本机讲话（本地麦克风电平）时压低音乐 */
+  /* 音乐闪避：他人讲话（云端/本地下行）或本机讲话时压低音乐 */
   if (state._musicPlaying) {
-    const shouldDuck = speaking.length > 0 || localVoiceLevel() > LOCAL_VOICE_RMS;
+    const shouldDuck = othersActive || (lLvl > LOCAL_VOICE_RMS && effRemote <= REMOTE_VOICE_RMS);
     if (shouldDuck) {
       state._musicDuckQuietAt = 0;
       if (!state._musicDuck) { state._musicDuck = true; applyMusicVolume(); }
@@ -2005,7 +2071,7 @@ function duckTick() {
     }
   }
 }
-setInterval(duckTick, 300);
+setInterval(duckTick, 120);
 /* 兼容既有调用点：不再硬静音麦克风，仅标记音乐播放状态并驱动音量闪避 */
 function micForMusic(muting) {
   if (state._musicPlaying === !!muting) return;
