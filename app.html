@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v41 · 2026-12-12</span>
+      <span style="color:#6c7694">应用版本 v42 · 2026-12-13</span>
     </div>
   </div>
 
@@ -1083,7 +1083,6 @@ function updateCount() {
 /* ---------------- 控制按钮 ---------------- */
 $('micBtn').addEventListener('click', () => {
   state.micOn = !state.micOn;
-  if (typeof _musicMutedMic !== 'undefined' && _musicMutedMic) _micBeforeMusic = state.micOn; // 音乐临时静音期间手动操作以手动为准
   state.myStream.getAudioTracks().forEach((t) => (t.enabled = state.micOn));
   setCtl($('micBtn'), state.micOn, '🎙️', '静音', '已静音');
   broadcast({ type: 'state', micOn: state.micOn, camOn: state.camOn });
@@ -1733,6 +1732,11 @@ async function collectDiag() {
   lines.push('【回声抑制】' + (state._duckOn
     ? '生效中（他人说话时本端发送已自动压低；远端音量=' + (Math.round(state._duckLevel * 100) / 10) + '%，信号源=云端活跃说话者）'
     : '待机（当前无他人说话，远端音量=' + (Math.round(state._duckLevel * 100) / 10) + '%）'));
+  lines.push('【音乐闪避】' + (state._musicPlaying
+    ? (state._musicDuck ? '生效中（有人说话，音乐压低至30%）' : '待机（无人说话，音乐音量=' + $('audioVol').value + '%）')
+      + ' · 麦克风全程保持开启（三方通话不受影响）'
+      + (state.pubMusic ? ' · 音乐轨 128kbps 立体声 / DTX关' : state._musicFromRid ? ' · 接收成员音乐轨' : '')
+    : '未播放'));
   for (const [rid, r] of Object.entries(state.peers)) {
     const p = lkRemoteList().find((x) => x.identity === rid);
     const q = p ? { excellent: '优', good: '良', poor: '差', lost: '失联', unknown: '未知' }[p.connectionQuality] || p.connectionQuality : '未知';
@@ -1833,8 +1837,6 @@ document.querySelectorAll('[data-close]').forEach((b) =>
 
 /* ---------------- 音乐播放：本机播放 + 全员同步（16KB 分片经数据通道分发） ---------------- */
 let audioEl = null;
-let _musicMutedMic = false; // 课件音频播放中已临时静音麦克风（防外放回声叠加）
-let _micBeforeMusic = true; // 播放前的麦克风状态，停止后恢复
 let _audioPendingPlay = false; // play() 被自动播放策略拦截：等下一次用户手势重试
 let _audioStalls = 0; // 本次音频播放中的断续（waiting/stalled）次数
 let _audioStallTimer = null;
@@ -1898,24 +1900,69 @@ function audioStallHit() {
     syncAudioButtons();
   }, 1200);
 }
-/* 外放课件音频时本机麦克风会再次拾音并经语音通道回传，与清晰文件版叠加导致听不清；
-   播放中统一临时静音麦克风，停止后自动恢复 */
-/* ---------------- 半双工回声抑制（v41：云端活跃说话者驱动） ----------------
-   外放时远端声音被本机麦克风拾回传出即形成回声，浏览器 AEC 对手机外放
-   （尤其微信内核）效果不足。v40 版基于本地 WebAudio 读远端轨电平，实测
-   Chrome 对 WebRTC 远端轨的 MediaStreamSource 读数不稳定，抑制时触发时
-   不触发（回响时有时无）且触发/恢复抖动（通话断续感）。v41 改用 LiveKit
-   云端活跃说话者事件（ActiveSpeakersChanged，SFU 基于 RTP 活跃度计算，
-   信号稳定）：他人说话即时静音本端发送（track.enabled=false，不发状态
-   广播、远端界面无感知），无人说话持续 2 秒后恢复；戴耳机几乎不触发。 */
+/* ---------------- 语音优先（v42：音乐期间保持三方通话清晰） ----------------
+   v37 起音乐播放会硬静音全员麦克风（state.micOn=false + track.enabled=false），
+   三方一旦放音乐即无人可讲话，这是"播放音乐时三方不清晰"的主因。
+   v41 回声抑制已改用云端活跃说话者（SFU 基于 RTP 音量，信号稳定）。
+   v42 在同一信号上做两件事：
+     ① 回声抑制：他人说话时临时关闭本端发送（半双工），静默 2 秒后恢复；
+     ② 音乐闪避（ducking）：有人说话时把音乐压低，说完恢复，人声优先。
+   音乐发布者可能因音乐轨被 SFU 判为"持续说话者"，故从说话者集合中排除，
+   避免成员端麦克风被音乐长期压低；发布者本人讲话由其本机麦克风电平识别，
+   本机电平会同步压低本机播放与已发布的音乐轨，成员端自然听清。 */
 const DUCK_SPEAKER_LEVEL = 0.05; // 他人说话判定（SFU audioLevel 0~1）
 const DUCK_RESUME_MS = 2000;     // 无人说话持续多久后恢复发送
+const LOCAL_VOICE_RMS = 0.045;   // 本机麦克风电平判定（本地轨，检测稳定）
+const MUSIC_DUCK_RATIO = 0.3;    // 说话时音乐音量比例
+const MUSIC_DUCK_RESUME_MS = 1000; // 说完多久恢复音乐音量（滞回，防音量抖动）
 state._speakers = [];
 state._duckOn = false;
 state._duckQuietAt = 0;
 state._duckLevel = 0;
-function duckRemoteSpeaking() {
-  return (state._speakers || []).filter((p) => p.identity !== state.identity && (p.audioLevel || 0) > DUCK_SPEAKER_LEVEL);
+state._musicPlaying = false;
+state._musicDuck = false;
+state._musicDuckQuietAt = 0;
+let _localVoiceCtx = null, _localVoiceAn = null, _localVoiceBuf = null, _localVoiceSrc = null, _localVoiceTrack = null;
+function musicPublisherRid() {
+  return state._musicFromRid || (state.pubMusic ? state.identity : null);
+}
+/* 真正的"人在说话"：排除本机、排除音乐发布者（其电平来自音乐轨） */
+function voiceSpeakers() {
+  const mp = musicPublisherRid();
+  return (state._speakers || []).filter((p) => p.identity !== state.identity
+    && p.identity !== mp && (p.audioLevel || 0) > DUCK_SPEAKER_LEVEL);
+}
+function duckRemoteSpeaking() { return voiceSpeakers(); }
+function localVoiceLevel() {
+  const mt = state.myStream && state.myStream.getAudioTracks()[0];
+  if (!mt || !mt.enabled || mt.readyState !== 'live') return 0;
+  try {
+    if (!_localVoiceAn || _localVoiceTrack !== mt) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return 0;
+      /* 麦克风轨被替换（权限重试/重连）时重建分析器，避免一直读旧轨 */
+      if (_localVoiceSrc) { try { _localVoiceSrc.disconnect(); } catch (_) {} }
+      if (!_localVoiceCtx) _localVoiceCtx = new AC();
+      _localVoiceTrack = mt;
+      _localVoiceSrc = _localVoiceCtx.createMediaStreamSource(new MediaStream([mt]));
+      _localVoiceAn = _localVoiceCtx.createAnalyser();
+      _localVoiceAn.fftSize = 1024;
+      _localVoiceSrc.connect(_localVoiceAn);
+      _localVoiceBuf = new Uint8Array(_localVoiceAn.fftSize);
+    }
+    if (_localVoiceCtx.state === 'suspended') { try { _localVoiceCtx.resume(); } catch (_) {} return 0; }
+    _localVoiceAn.getByteTimeDomainData(_localVoiceBuf);
+    let sum = 0;
+    for (let i = 0; i < _localVoiceBuf.length; i++) { const v = (_localVoiceBuf[i] - 128) / 128; sum += v * v; }
+    return Math.sqrt(sum / _localVoiceBuf.length);
+  } catch (_) { return 0; }
+}
+function applyMusicVolume() {
+  const base = ($('audioVol').value || 100) / 100;
+  const v = base * (state._musicDuck ? MUSIC_DUCK_RATIO : 1);
+  if (state.musicGain) { try { state.musicGain.gain.value = v; } catch (_) {} }
+  else if (audioEl) audioEl.volume = v;
+  Object.values(state.peers).forEach((r) => { if (r._musicEl) r._musicEl.volume = v; });
 }
 function duckTick() {
   if (!state.joined || !state.room) return;
@@ -1924,13 +1971,13 @@ function duckTick() {
   const speaking = duckRemoteSpeaking();
   state._duckLevel = speaking.length ? Math.max.apply(null, speaking.map((p) => p.audioLevel)) : 0;
   if (!state._duckOn) {
-    if (speaking.length && state.micOn && !_musicMutedMic) {
+    if (speaking.length && state.micOn) {
       mt.enabled = false;
       state._duckOn = true;
       state._duckQuietAt = 0;
       if (!state._duckToasted) {
         state._duckToasted = true;
-        toast('已开启回声抑制：对方讲话时您的麦克风自动压低；戴耳机则不会触发', 4000);
+        toast('已开启回声抑制与音乐闪避：他人讲话时麦克风自动压低、音乐自动避让人声', 4000);
       }
     }
   } else {
@@ -1939,34 +1986,35 @@ function duckTick() {
     if (Date.now() - state._duckQuietAt >= DUCK_RESUME_MS) {
       state._duckOn = false;
       state._duckQuietAt = 0;
-      if (state.micOn && !_musicMutedMic) mt.enabled = true;
+      if (state.micOn) mt.enabled = true;
+    }
+  }
+  /* 音乐闪避：他人讲话（云端）或本机讲话（本地麦克风电平）时压低音乐 */
+  if (state._musicPlaying) {
+    const shouldDuck = speaking.length > 0 || localVoiceLevel() > LOCAL_VOICE_RMS;
+    if (shouldDuck) {
+      state._musicDuckQuietAt = 0;
+      if (!state._musicDuck) { state._musicDuck = true; applyMusicVolume(); }
+    } else if (state._musicDuck) {
+      if (!state._musicDuckQuietAt) state._musicDuckQuietAt = Date.now();
+      if (Date.now() - state._musicDuckQuietAt >= MUSIC_DUCK_RESUME_MS) {
+        state._musicDuck = false;
+        state._musicDuckQuietAt = 0;
+        applyMusicVolume();
+      }
     }
   }
 }
 setInterval(duckTick, 300);
+/* 兼容既有调用点：不再硬静音麦克风，仅标记音乐播放状态并驱动音量闪避 */
 function micForMusic(muting) {
-  if (muting) {
-    if (_musicMutedMic) return;
-    _musicMutedMic = true;
-    if (state.micOn && state.myStream && state.myStream.getAudioTracks().length) {
-      state.micOn = false;
-      state.myStream.getAudioTracks().forEach((t) => (t.enabled = false));
-      setCtl($('micBtn'), false, '🎙️', '静音', '已静音');
-      broadcast({ type: 'state', micOn: false, camOn: state.camOn });
-      renderMyTile();
-      toast('课件音频播放中：已临时静音麦克风防止回声，停止后自动恢复', 3000);
-    }
-  } else {
-    if (!_musicMutedMic) return;
-    _musicMutedMic = false;
-    if (_micBeforeMusic && state.myStream && state.myStream.getAudioTracks().length) {
-      state.micOn = true;
-      state.myStream.getAudioTracks().forEach((t) => (t.enabled = true));
-      setCtl($('micBtn'), true, '🎙️', '静音', '已静音');
-      broadcast({ type: 'state', micOn: true, camOn: state.camOn });
-      renderMyTile();
-    }
+  if (state._musicPlaying === !!muting) return;
+  state._musicPlaying = !!muting;
+  if (!muting) {
+    state._musicDuck = false;
+    state._musicDuckQuietAt = 0;
   }
+  applyMusicVolume();
 }
 $('audioPickBtn').addEventListener('click', pickAudioFile);
 function syncAudioButtons() {
@@ -2024,13 +2072,24 @@ async function publishMusicTrack() {
     if (!state.musicCtx) state.musicCtx = new AC();
     if (state.musicSrc) { try { state.musicSrc.disconnect(); } catch (_) {} }
     if (state.musicCtx.state === 'suspended') { try { await state.musicCtx.resume(); } catch (_) {} }
+    /* v42：音量统一经 GainNode 控制，"音乐闪避"可同时压低本机播放与已发布音轨 */
+    if (state.musicGain) { try { state.musicGain.disconnect(); } catch (_) {} }
     state.musicSrc = state.musicCtx.createMediaElementSource(audioEl);
+    state.musicGain = state.musicCtx.createGain();
+    state.musicGain.gain.value = ($('audioVol').value || 100) / 100;
     const dest = state.musicCtx.createMediaStreamDestination();
-    state.musicSrc.connect(dest);
-    state.musicSrc.connect(state.musicCtx.destination); // 本机继续可听
+    state.musicSrc.connect(state.musicGain);
+    state.musicGain.connect(dest);
+    state.musicGain.connect(state.musicCtx.destination); // 本机继续可听
+    audioEl.volume = 1; // 音量由 musicGain 统一控制，避免二次衰减
     const track = dest.stream.getAudioTracks()[0];
     if (!track) return null;
-    state.pubMusic = await room.localParticipant.publishTrack(track, { name: 'wk-music' });
+    /* v42：音乐按 128kbps 立体声发布并关闭 DTX，避免 48kbps 单声道发闷、断续 */
+    const pubOpts = { name: 'wk-music', dtx: false, red: true, forceStereo: true };
+    const AP = LivekitClient.AudioPresets;
+    if (AP && AP.musicHighQualityStereo) pubOpts.audioPreset = AP.musicHighQualityStereo;
+    state.pubMusic = await room.localParticipant.publishTrack(track, pubOpts);
+    applyMusicVolume();
     return state.pubMusic;
   } catch (e) { return null; }
 }
@@ -2041,6 +2100,7 @@ function unpublishMusicTrack() {
     state.pubMusic = null;
   }
   if (state.musicSrc) { try { state.musicSrc.disconnect(); } catch (_) {} state.musicSrc = null; }
+  if (state.musicGain) { try { state.musicGain.disconnect(); } catch (_) {} state.musicGain = null; }
 }
 /* 成员端：接收主讲的音乐音轨 → 独立隐藏 Audio 实时播放 */
 function setRemoteMusic(rec, pub) {
@@ -2055,7 +2115,7 @@ function setRemoteMusic(rec, pub) {
     state._musicFromRid = rid;
     const a = new Audio();
     a.srcObject = new MediaStream([pub.track.mediaStreamTrack]);
-    a.volume = ($('audioVol').value || 100) / 100;
+    a.volume = ($('audioVol').value || 100) / 100 * (state._musicDuck ? MUSIC_DUCK_RATIO : 1);
     a.setAttribute('playsinline', '');
     a.style.display = 'none';
     document.body.appendChild(a); // iOS：元素须在 DOM 中才能可靠播放
@@ -2110,6 +2170,7 @@ function attachAudioUi(el) {
   });
   el.addEventListener('ended', () => {
     syncAudioButtons();
+    micForMusic(false);
     $('audioPlayer').style.display = 'none'; // 播放完毕隐藏进度条
     $('deckMusicBar').style.display = 'none'; // 整条音乐栏收起，需再点 🎵 唤出
     $('audioName').textContent = ''; // 清残留曲名（音乐条为全局浮动，残留会误导）
@@ -2118,6 +2179,7 @@ function attachAudioUi(el) {
     releaseAudioEl(el); // 释放元素与 blob URL：结束状态等同于未选曲，再点 🎵 可直接选新曲
   });
   el.addEventListener('error', () => {
+    micForMusic(false);
     $('audioPlayer').style.display = 'none';
     $('deckMusicBar').style.display = 'none';
     $('audioName').textContent = '';
@@ -2141,10 +2203,7 @@ $('audioToggle').addEventListener('click', () => {
 $('audioSeek').addEventListener('input', () => {
   if (audioEl && audioEl.duration) audioEl.currentTime = audioEl.duration * ($('audioSeek').value / 1000);
 });
-$('audioVol').addEventListener('input', () => {
-  if (audioEl) audioEl.volume = $('audioVol').value / 100;
-  Object.values(state.peers).forEach((r) => { if (r._musicEl) r._musicEl.volume = $('audioVol').value / 100; });
-});
+$('audioVol').addEventListener('input', () => { applyMusicVolume(); });
 function fmtTime(s) {
   s = Math.floor(s || 0);
   return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
