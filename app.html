@@ -290,7 +290,7 @@
     <div class="hint">
       建议使用 Chrome / Edge / Safari 浏览器<br />
       手机上可「添加到主屏幕」，像 App 一样全屏使用<br />
-      <span style="color:#6c7694">应用版本 v43 · 2026-12-13</span>
+      <span style="color:#6c7694">应用版本 v44 · 2026-12-13</span>
     </div>
   </div>
 
@@ -1735,6 +1735,7 @@ async function collectDiag() {
     + ' · 云端说话者=' + (Math.round(state._duckLevel * 100) / 10) + '%'
     + ' · 本地下行=' + (Math.round((state._remoteLevel || 0) * 1000) / 10) + '%'
     + ' · 本端插话=' + (Math.round((state._localTalk || 0) * 1000) / 10) + '%'
+    + ' · 下行保持=' + (Date.now() < (state._remoteHoldUntil || 0) ? '生效' : '无')
     + ' · 信号源=云端活跃说话者+本地下行（双信号）');
   lines.push('【音乐闪避】' + (state._musicPlaying
     ? (state._musicDuck ? '生效中（有人说话，音乐压低至30%）' : '待机（无人说话，音乐音量=' + $('audioVol').value + '%）')
@@ -1920,6 +1921,8 @@ const DUCK_SPEAKER_LEVEL = 0.02; // 云端他人说话判定（SFU audioLevel 0~
 const DUCK_RESUME_MS = 1000;     // 双信号均静默多久后恢复发送
 const REMOTE_VOICE_RMS = 0.05;   // 本地下行轨电平判定（补充 SFU 上报间歇；高于采集底噪）
 const LOCAL_TALK_RMS = 0.05;     // 本端插话判定（克隆轨，抑制期间仍可采集）
+const REMOTE_HOLD_MS = 400;      // 下行信号短时保持，覆盖语句停顿瞬间的电平归零
+const TALK_CONFIRM_TICKS = 4;    // 本端插话连续确认（4×120ms），过滤外放回声与房间混响
 const LOCAL_VOICE_RMS = 0.045;   // 音乐闪避用的本机麦克风电平判定
 const MUSIC_DUCK_RATIO = 0.3;    // 说话时音乐音量比例
 const MUSIC_DUCK_RESUME_MS = 1000; // 说完多久恢复音乐音量（滞回，防音量抖动）
@@ -1932,6 +1935,9 @@ state._musicDuck = false;
 state._musicDuckQuietAt = 0;
 state._remoteLevel = 0;
 state._localTalk = 0;
+state._remoteHoldUntil = 0;
+state._remoteHoldOn = false;
+state._talkStreak = 0;
 let _localVoiceCtx = null, _localVoiceAn = null, _localVoiceBuf = null, _localVoiceSrc = null, _localVoiceTrack = null, _voiceProbe = null;
 let _remoteVoiceCtx = null, _remoteVoiceAn = null, _remoteVoiceBuf = null, _remoteVoiceSrcs = [], _remoteVoiceKey = '';
 function musicPublisherRid() {
@@ -2025,10 +2031,22 @@ function duckTick() {
   /* 音乐播放期间本机外放的音乐会混入下行轨，补充信号无法区分音乐与人声，
      此时退回云端信号（v42 语义），由音乐闪避承担语音优先 */
   const effRemote = state._musicPlaying ? 0 : rLvl;
-  const othersActive = speaking.length > 0 || effRemote > REMOTE_VOICE_RMS;
-  /* 克隆轨会采集到本机扬声器外放的对方语音（回声），故插话放行须以本地下行静默为前提，
-     否则会把回声误判为人声而放开发送，回声复发 */
-  const localTalk = lLvl > LOCAL_TALK_RMS && effRemote <= REMOTE_VOICE_RMS;
+  if (state._musicPlaying) { state._remoteHoldUntil = 0; state._remoteHoldOn = false; }
+  else if (effRemote > REMOTE_VOICE_RMS) {
+    /* 单次计时：从"静默→有声"的过渡起算，不被偶发尖峰反复续期而长期卡住本端插话 */
+    if (!state._remoteHoldOn) state._remoteHoldUntil = Date.now() + REMOTE_HOLD_MS;
+    state._remoteHoldOn = true;
+  } else state._remoteHoldOn = false;
+  /* v44：下行信号短时保持。语句停顿瞬间电平归零而云端仍在上报说话者，
+     瞬时值会误判"对方已说完"并放行本端，形成回响窗口 */
+  const remoteActive = effRemote > REMOTE_VOICE_RMS || Date.now() < (state._remoteHoldUntil || 0);
+  const othersActive = speaking.length > 0 || remoteActive;
+  /* 插话放行三重约束：云端无说话者 + 下行（含保持）静默 + 连续确认。
+     克隆轨会采集到本机外放的对方语音与房间混响，须防止把回声误判为人声 */
+  if (lLvl > LOCAL_TALK_RMS && speaking.length === 0 && !remoteActive) state._talkStreak = (state._talkStreak || 0) + 1;
+  else if (speaking.length > 0 || remoteActive) state._talkStreak = 0;
+  /* lLvl 瞬时抖动不清零，只有明确出现对方信号才重置，避免真人插话被偶发底噪打断 */
+  const localTalk = state._talkStreak >= TALK_CONFIRM_TICKS;
   if (state._duckOn && localTalk) {
     /* 语音优先：本端明确插话立即放行，不被他人尾音或 SFU 上报延迟卡住 */
     state._duckOn = false;
@@ -2057,7 +2075,7 @@ function duckTick() {
   }
   /* 音乐闪避：他人讲话（云端/本地下行）或本机讲话时压低音乐 */
   if (state._musicPlaying) {
-    const shouldDuck = othersActive || (lLvl > LOCAL_VOICE_RMS && effRemote <= REMOTE_VOICE_RMS);
+    const shouldDuck = othersActive || (lLvl > LOCAL_VOICE_RMS && !remoteActive);
     if (shouldDuck) {
       state._musicDuckQuietAt = 0;
       if (!state._musicDuck) { state._musicDuck = true; applyMusicVolume(); }
